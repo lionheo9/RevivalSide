@@ -196,6 +196,19 @@ module.exports = {
         }
       }
     }
+    // Dive fields the squads the player is not currently using as free
+    // reinforcements: the game deploys their leaders one at a time as each
+    // timer elapses. They travel on the deck as assistUnits and land in
+    // NKMGameTeamData.m_listAssistUnitData, which is what the HUD's extra
+    // deploy slot renders.
+    if (playerDeck && diveGameLoad && Array.isArray(diveGameLoad.assistUnits) && diveGameLoad.assistUnits.length) {
+      playerDeck.assistUnits = diveGameLoad.assistUnits;
+      console.log(
+        `[game-load:dive] assistUnits=${diveGameLoad.assistUnits.length}[${diveGameLoad.assistUnits
+          .map((unit) => `unitId${unit.unitId}/uid${unit.unitUid}`)
+          .join(", ")}]`
+      );
+    }
     if (playerDeck && !stage.tutorial && playerDeck.units && playerDeck.units.length) {
       console.log(
         `[game-load] selectedDeck deckType=${playerDeck.deckType} index=${playerDeck.deckIndex} ${

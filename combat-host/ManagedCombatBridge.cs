@@ -4526,6 +4526,27 @@ internal static class ManagedCombatBridge
                 if (firstUnitUid <= 0) firstUnitUid = unitUid;
             }
 
+            // Assist units are the free reinforcement slot: the HUD shows them
+            // beside the deck and NKMGameServerHost walks the list in order as
+            // each timer elapses. Without this the list stayed empty, because
+            // the clear above wiped it and only m_listUnitData was refilled.
+            var assistList = GetField(teamA, "m_listAssistUnitData");
+            foreach (var unitData in playerDeck.AssistUnits.OrderBy(unit => unit.SlotIndex))
+            {
+                var assistUid = ParseLong(unitData.UnitUid);
+                if (unitData.UnitId <= 0 || assistUid <= 0) continue;
+                AddCollectionItem(assistList, CreateBasicUnit(
+                    unitData.UnitId,
+                    assistUid,
+                    Math.Max(1, unitData.Level),
+                    unitData.SkinId,
+                    unitData.TacticLevel,
+                    unitData.LimitBreakLevel,
+                    userUid,
+                    unitData.SkillLevels,
+                    GetValidUnitEquipItemUids(unitData, validEquipItemUids)));
+            }
+
             var leaderUid = ParseLong(playerDeck.LeaderUnitUid);
             if (leaderUid <= 0) leaderUid = firstUnitUid;
             if (leaderUid > 0) SetField(teamA, "m_LeaderUnitUID", leaderUid);
@@ -6477,6 +6498,7 @@ internal static class ManagedCombatBridge
                 $"operatorUnits={DescribeUnitList(GetField(team, "m_listOperatorUnitData"))}",
                 $"tacticalCommands={DescribeTacticalCommands(GetField(team, "m_listTacticalCommandData"))}",
                 $"units={DescribeUnitList(GetField(team, "m_listUnitData"))}",
+                $"assist={DescribeUnitList(GetField(team, "m_listAssistUnitData"))}",
                 $"events={DescribeUnitList(GetField(team, "m_listEvevtUnitData"))}",
                 $"dynamic={CountCollection(GetField(team, "m_listDynamicRespawnUnitData"))}",
                 $"env={CountCollection(GetField(team, "m_listEnvUnitData"))}",
