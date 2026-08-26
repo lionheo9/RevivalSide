@@ -1501,7 +1501,7 @@ function normalizeDiveState(dive, options = {}) {
       : positiveInt(selectedSlot && selectedSlot.eventValue)
     : 0;
   return {
-    diveUid: String(toBigInt(data.diveUid || data.DiveUid || 0)),
+    diveUid: String(toSerializableUid(data.diveUid || data.DiveUid || 0)),
     cityID: positiveInt(data.cityID) || firstCityId(),
     isAuto: Boolean(data.isAuto),
     floor: {
@@ -4171,14 +4171,53 @@ function getKnownDungeonRow(dungeonID) {
   return id > 0 ? getTables().dungeonsById.get(id) || null : null;
 }
 
+// World-map uids (dive, raid) are serialized as Int64 — NKMDiveGameData.diveUid
+// and friends. A varint wider than 10 bytes desyncs the client's
+// PacketReader.ReadRawVarInt64 and the whole JOIN_LOBBY_ACK becomes unparseable,
+// so every uid handed out here has to stay inside Int64.
+const INT64_MAX = 9223372036854775807n;
+
+// The old default was userUid * 1000000n. That was sized for the placeholder uid
+// (1e9 -> 1.0000005e15, fine), but a real imported official account has a uid
+// around 3.46e18, and 3.46e18 * 1e6 overflows Int64 by ~375000x. Fold the uid
+// into 1e12 first so the product stays under 1e18 while keeping twelve digits of
+// per-account uniqueness.
+const UID_ACCOUNT_MODULUS = 1000000000000n;
+
+function isSerializableUid(value) {
+  try {
+    const uid = toBigInt(value || 0);
+    return uid >= 0n && uid <= INT64_MAX;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Repairs a uid already written to users.json by the old overflowing formula.
+// Folding is deterministic, so a given dive keeps one stable uid across loads
+// instead of being handed a fresh one on every normalize.
+function toSerializableUid(value) {
+  let uid;
+  try {
+    uid = toBigInt(value || 0);
+  } catch (_) {
+    return 0n;
+  }
+  if (uid < 0n) uid = -uid;
+  return uid <= INT64_MAX ? uid : uid % (UID_ACCOUNT_MODULUS * 1000000n);
+}
+
 function defaultNextUid(user) {
-  return String(toBigInt(user && user.userUid ? user.userUid : 1000000000n) * 1000000n + 500000n);
+  const account = toBigInt(user && user.userUid ? user.userUid : 1000000000n);
+  return String((account % UID_ACCOUNT_MODULUS) * 1000000n + 500000n);
 }
 
 function nextWorldMapUid(user, options = {}) {
   const state = ensureBareWorldMapState(user, options);
-  state.nextUid = String(state.nextUid || defaultNextUid(user));
-  const next = toBigInt(state.nextUid || 0);
+  // Re-seed rather than trust a stored cursor that predates the bound above;
+  // otherwise a save poisoned by the old formula keeps issuing unusable uids.
+  if (!state.nextUid || !isSerializableUid(state.nextUid)) state.nextUid = defaultNextUid(user);
+  const next = toBigInt(state.nextUid);
   state.nextUid = String(next + 1n);
   return next;
 }
