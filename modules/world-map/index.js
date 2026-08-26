@@ -1306,7 +1306,16 @@ function startDive(user, req, options = {}) {
   const costCount = Math.max(0, Number(templet && templet.STAGE_REQ_ITEM_COUNT) || 1);
   const spent = spendMiscItem(user, costItemId, costCount, { regDate: String(binaryNow(options)) });
   if (spent) costItems.push(spent);
-  return { cityID: city.cityID, dive, costItems };
+  // Echo the city the client asked about, not a defaulted one. DIVE_START_ACK's
+  // cityID is a gate in NKCPacketHandlersLobby.OnRecv: a non-zero value sends
+  // the client down the world-map dive-event path, where it calls
+  // NKMWorldMapEventTemplet.Find(city.worldMapEventGroup.worldmapEventID) and
+  // dereferences the result with no null check. A plain DIVE_SEARCH run belongs
+  // to no city, so the client sends cityID 0 and expects 0 back; answering with
+  // a defaulted city id made Find(0) return null, the handler threw before
+  // reaching ScenChangeFade, and the dive was created without ever being
+  // entered — the button then read "resume dive" and a second press was needed.
+  return { cityID: positiveInt(req.cityID), dive, costItems };
 }
 
 function createDiveState(user, options = {}) {
