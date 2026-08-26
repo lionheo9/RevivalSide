@@ -293,6 +293,10 @@ const GAME_PAUSE_ACK = 813;
 const GAME_RESPAWN_ACK = 817;
 const GAME_SHIP_SKILL_REQ = 818;
 const GAME_SHIP_SKILL_ACK = 819;
+const GAME_TACTICAL_COMMAND_ACK = 843;
+// NEC_GAME_TACTICAL_COMMAND_CANNOT_USE: makes the client surface a failure
+// message and reset the button rather than play the skill.
+const TACTICAL_COMMAND_UNAVAILABLE_ERROR = 93;
 const GAME_GIVEUP_REQ = 823;
 const GAME_GIVEUP_ACK = 824;
 const GAME_USE_UNIT_SKILL_REQ = 829;
@@ -1532,6 +1536,7 @@ function createPacketContext() {
     handleDynamicBattlePause,
     handleDynamicBattleUnitSkill,
     handleDynamicBattleShipSkill,
+    handleDynamicBattleTacticalCommand,
     applyCombatControls,
     sendManagedOrImmediatePacket,
     sendManagedOrImmediatePackets,
@@ -1546,6 +1551,7 @@ function createPacketContext() {
     decodeGameRespawnReq,
     decodeGameUnitSkillReq,
     decodeGameShipSkillReq,
+    decodeGameTacticalCommandReq,
     buildGameLoadAck,
     getCapturedServerPayloadTemplate,
     buildRespawnAck,
@@ -3354,6 +3360,58 @@ function handleDynamicBattleUnitSkill(socket, req) {
     "battle-manager-unit-skill"
   );
   return true;
+}
+
+function decodeGameTacticalCommandReq(payload) {
+  try {
+    const decrypted = decryptCopy(payload);
+    const tcid = readSignedVarInt(decrypted, 0);
+    return { tcid: tcid.value, decodedBytes: tcid.offset };
+  } catch (err) {
+    console.log(`[GAME_TACTICAL_COMMAND_REQ] decode failed: ${err.message}`);
+    return null;
+  }
+}
+
+function handleDynamicBattleTacticalCommand(socket, req) {
+  const replay = socket.session && socket.session.gameReplay;
+  if (!replay || !DYNAMIC_BATTLE_MANAGER || !req) return false;
+  const result = combatHandler.handleTacticalCommand({ replay, req });
+  if (result && result.handled) {
+    sendManagedOrImmediatePackets(socket, result.packets);
+    console.log(
+      `[combat-host] tactical command tcid=${req.tcid} packets=${(result.packets || []).length}`
+    );
+    return true;
+  }
+  // No managed session. NKCGameClient.OnRecv dereferences cTacticalCommandData
+  // on every path, including the error path, so the ACK must always carry a
+  // real object -- a null one faults the client mid-battle.
+  sendServerGamePacket(
+    socket,
+    GAME_TACTICAL_COMMAND_ACK,
+    buildGameTacticalCommandAckPayload(req.tcid, TACTICAL_COMMAND_UNAVAILABLE_ERROR),
+    "battle-manager-tactical-command"
+  );
+  return true;
+}
+
+function buildGameTacticalCommandAckPayload(tcid, errorCode = 0) {
+  return Buffer.concat([
+    writeSignedVarInt(Number(errorCode) || 0), // errorCode
+    writeNullableObject(
+      Buffer.concat([
+        writeSignedVarInt(Number(tcid) || 0), // m_TCID
+        writeByte(0), // m_Level
+        writeFloatLE(0), // m_fCoolTimeNow
+        writeByte(0), // m_UseCount
+        writeByte(0), // m_ComboCount
+        writeFloatLE(0), // m_fComboResetCoolTimeNow
+        writeBool(false), // m_bCoolTimeOn
+        writeFloatLE(0), // m_fActiveTime
+      ])
+    ),
+  ]);
 }
 
 function handleDynamicBattleShipSkill(socket, req) {

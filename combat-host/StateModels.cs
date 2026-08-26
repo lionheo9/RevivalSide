@@ -75,8 +75,20 @@ public sealed class PlayerDeckData
     public string OperatorUid { get; set; } = "0";
     public int OperatorId { get; set; }
     public int OperatorLevel { get; set; } = 1;
+    public int OperatorExp { get; set; }
+    public bool OperatorLocked { get; set; }
+    public bool OperatorFromContract { get; set; }
+    public PlayerOperatorSkillData? OperatorMainSkill { get; set; }
+    public PlayerOperatorSkillData? OperatorSubSkill { get; set; }
     public List<PlayerEquipItemData> EquipItems { get; set; } = [];
     public List<PlayerUnitData> Units { get; set; } = [];
+}
+
+public sealed class PlayerOperatorSkillData
+{
+    public int Id { get; set; }
+    public int Level { get; set; } = 1;
+    public int Exp { get; set; }
 }
 
 public sealed class PlayerEquipItemData
@@ -264,6 +276,11 @@ public sealed class ShipSkillReq
     public int GameUnitUID { get; set; }
     public int ShipSkillID { get; set; }
     public double SkillPosX { get; set; }
+}
+
+public sealed class TacticalCommandReq
+{
+    public int TCID { get; set; }
 }
 
 public sealed class UnitState

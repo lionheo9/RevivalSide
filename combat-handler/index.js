@@ -182,6 +182,10 @@ function createCombatHandler(options = {}) {
     return handleManagedSkill("handleShipSkill", request, "managed-ship-skill");
   }
 
+  function handleTacticalCommand(request = {}) {
+    return handleManagedSkill("handleTacticalCommand", request, "managed-tactical-command");
+  }
+
   function handleManagedSkill(command, request, fallbackLabel) {
     const replay = request.replay;
     const req = request.req;
@@ -801,6 +805,7 @@ function createCombatHandler(options = {}) {
     handlePause,
     handleUnitSkill,
     handleShipSkill,
+    handleTacticalCommand,
     tick,
     buildSync,
     buildGameSync: buildSync,

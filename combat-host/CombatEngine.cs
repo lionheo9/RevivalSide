@@ -46,6 +46,7 @@ internal sealed class CombatEngine
             "handlePause" => HandlePause(Read<PauseCommandData>(request.Data)),
             "handleUnitSkill" => HandleUnitSkill(Read<UnitSkillCommandData>(request.Data)),
             "handleShipSkill" => HandleShipSkill(Read<ShipSkillCommandData>(request.Data)),
+            "handleTacticalCommand" => HandleTacticalCommand(Read<TacticalCommandCommandData>(request.Data)),
             "buildSync" => BuildSync(Read<SyncCommandData>(request.Data)),
             "buildTimeline" => BuildTimeline(Read<TimelineCommandData>(request.Data)),
             "buildInitialSync" => BuildInitialSync(Read<BattleCommandData>(request.Data)),
@@ -70,8 +71,8 @@ internal sealed class CombatEngine
 
     private HostResponse Warmup()
     {
-        return ManagedCombatBridge.TryWarmup(options, out var error)
-            ? new HostResponse { Ok = true }
+        return ManagedCombatBridge.TryWarmup(options, out var summary, out var error)
+            ? new HostResponse { Ok = true, Summary = summary }
             : new HostResponse { Ok = false, Error = error ?? "managed warmup failed" };
     }
 
@@ -371,6 +372,16 @@ internal sealed class CombatEngine
         }
 
         return new HostResponse { Ok = false, Error = managedError ?? "managed ship skill unavailable" };
+    }
+
+    private HostResponse HandleTacticalCommand(TacticalCommandCommandData data)
+    {
+        if (ManagedCombatBridge.TryHandleTacticalCommand(data, out var managedResponse, out var managedError))
+        {
+            return managedResponse ?? new HostResponse { Ok = false, Error = managedError ?? "managed tactical command failed" };
+        }
+
+        return new HostResponse { Ok = false, Error = managedError ?? "managed tactical command unavailable" };
     }
 
     private HostResponse BuildSync(SyncCommandData data)
@@ -1150,6 +1161,11 @@ internal sealed class UnitSkillCommandData : BattleCommandData
 internal sealed class ShipSkillCommandData : BattleCommandData
 {
     public ShipSkillReq? Req { get; set; }
+}
+
+internal sealed class TacticalCommandCommandData : BattleCommandData
+{
+    public TacticalCommandReq? Req { get; set; }
 }
 
 internal sealed class SyncCommandData : BattleCommandData

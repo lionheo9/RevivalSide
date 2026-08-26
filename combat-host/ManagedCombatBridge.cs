@@ -21,6 +21,7 @@ internal static class ManagedCombatBridge
     private const int GamePauseAck = 813;
     private const int GameRespawnAck = 817;
     private const int GameShipSkillAck = 819;
+    private const int GameTacticalCommandAck = 843;
     private const int GameSync = 822;
     private const int GameUseUnitSkillAck = 830;
     private const int JoinLobbyAck = 205;
@@ -364,6 +365,10 @@ internal static class ManagedCombatBridge
         try
         {
             runtime.InitializeClientTables(options.ContentsTags);
+            // The table-load status carries the unit-stat linkage result, which is
+            // the difference between real combat stats and the HostOptions
+            // fallbacks; surface it so a warm host says which one it is.
+            summary = $"tableLoad[{runtime.OperatorTableLoadStatus}] statTemplet[{runtime.DescribeStatTempletLinkage()}] stats[{runtime.DescribeStatTempletSample()}]";
             return true;
         }
         catch (Exception ex)
@@ -1084,6 +1089,9 @@ internal static class ManagedCombatBridge
             }
             runtime.RefreshTutorialTeamADeck(gameData, dynamicGame.StageID, dynamicGame.DungeonID);
             runtime.ApplyPlayerIdentityTeamA(gameData, data.Stage?.PlayerDeck);
+            // Before SetGameData so NKCGameServerLocal sees the operator too, not
+            // just the 804 the client renders from.
+            runtime.ApplyPlayerOperatorTeamA(gameData, data.Stage?.PlayerDeck);
             runtime.ApplyGameType(gameData, dynamicGame);
             runtime.ApplyTeamAStartingRespawnCost(gameData, runtimeData);
             runtime.Invoke(server, "SetGameData", gameData);
@@ -1355,6 +1363,45 @@ internal static class ManagedCombatBridge
             session.RememberBattleState(data.BattleState);
             session.EnsureStarted();
             var packets = session.HandleShipSkill(data.Req);
+            response = new HostResponse
+            {
+                Ok = true,
+                DynamicGame = data.DynamicGame,
+                BattleState = data.BattleState,
+                Packets = packets
+            };
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.ToString();
+            response = new HostResponse { Ok = false, Error = error };
+            return false;
+        }
+    }
+
+    public static bool TryHandleTacticalCommand(
+        TacticalCommandCommandData data,
+        out HostResponse? response,
+        out string? error)
+    {
+        response = null;
+        if (!TryGetSession(data.DynamicGame, out var session, out error))
+        {
+            return false;
+        }
+
+        if (data.Req == null)
+        {
+            error = "tactical command request required";
+            return false;
+        }
+
+        try
+        {
+            session.RememberBattleState(data.BattleState);
+            session.EnsureStarted();
+            var packets = session.HandleTacticalCommand(data.Req);
             response = new HostResponse
             {
                 Ok = true,
@@ -1722,6 +1769,43 @@ internal static class ManagedCombatBridge
             var packets = new List<HostPacket>
             {
                 runtime.SerializePacket(ack, GameShipSkillAck, "managed-ship-skill")
+            };
+            packets.AddRange(UpdateAndDrainUntilResponsive(ManagedActionPrimeFrames));
+            return packets;
+        }
+
+        // Operator skills reach the server as GAME_TACTICAL_COMMAND_REQ. Run it
+        // through NKCGameServerLocal so the command's cooldown and effects apply
+        // in the managed simulation, exactly like ship skills.
+        public List<HostPacket> HandleTacticalCommand(TacticalCommandReq req)
+        {
+            var request = runtime.Create("ClientPacket.Game.NKMPacket_GAME_TACTICAL_COMMAND_REQ");
+            runtime.SetField(request, "TCID", req.TCID);
+
+            var ack = runtime.Create("ClientPacket.Game.NKMPacket_GAME_TACTICAL_COMMAND_ACK");
+            // OnRecv calls DeepCopyFromSource on ack.cTacticalCommandData without
+            // creating it, so the packet's own ctor is not enough here.
+            runtime.SetField(ack, "cTacticalCommandData", runtime.Create("NKM.NKMTacticalCommandData"));
+
+            // NKMGameServerHost.OnRecv also dereferences GetGameRuntimeData()
+            // without a null check; surface a usable message instead of a bare NRE.
+            if (runtime.Invoke(server, "GetGameRuntimeData") == null)
+            {
+                throw new InvalidOperationException(
+                    "managed server has no NKMGameRuntimeData; tactical command cannot resolve team runtime state");
+            }
+
+            var method = runtime.GetMethod(
+                server.GetType(),
+                "OnRecv",
+                runtime.GetType("ClientPacket.Game.NKMPacket_GAME_TACTICAL_COMMAND_REQ"),
+                runtime.GetType("ClientPacket.Game.NKMPacket_GAME_TACTICAL_COMMAND_ACK"));
+            var errorCode = method.Invoke(server, [request, ack]);
+            runtime.SetField(ack, "errorCode", errorCode);
+
+            var packets = new List<HostPacket>
+            {
+                runtime.SerializePacket(ack, GameTacticalCommandAck, "managed-tactical-command")
             };
             packets.AddRange(UpdateAndDrainUntilResponsive(ManagedActionPrimeFrames));
             return packets;
@@ -3618,7 +3702,217 @@ internal static class ManagedCombatBridge
             nkcMainType.GetMethod("NKCInit", BindingFlags.Public | BindingFlags.Static)!.Invoke(null, null);
             LoadOptionalStaticTable("NKM.NKMBattleConditionManager", "LoadFromLua");
             LoadOptionalStaticTable("NKM.NKMTacticUpdateTemplet", "LoadFromLua");
+            OperatorTableLoadStatus = LoadOperatorSkillTables()
+                + " " + JoinUnitTempletBases();
             clientTablesInitialized = true;
+        }
+
+        public string OperatorTableLoadStatus { get; private set; } = "not-attempted";
+
+        // NKCInit loads LUA_OPERATOR_SKILL_TEMPLET and LUA_TACTICAL_COMMAND_TEMPLET,
+        // but neither container is populated in this host, so AddTacticalCommand
+        // never builds the operator's in-battle tactical command. Load them
+        // explicitly, the same way the other optional combat tables are handled.
+        private string LoadOperatorSkillTables()
+        {
+            var parts = new List<string>();
+            parts.Add("operatorSkill=" + TryLoadTempletTable(
+                "NKM.NKMOperatorSkillTemplet", "LoadFromLua",
+                "AB_SCRIPT_UNIT_DATA", "LUA_OPERATOR_SKILL_TEMPLET", "m_OperatorSkillTable"));
+            parts.Add("tacticalCommand=" + TryLoadTacticalCommandTable());
+            return string.Join(" ", parts);
+        }
+
+        // NKCInit is truncated to the combat-relevant prefix (see
+        // ManagedAssemblyPatcher.PatchNkcInitCombatOnly, which cuts everything
+        // after NKMEventConditionV2.LoadTempletMacro). The cut lands well before
+        // NKCInit's own call to NKCTempletContainerUtil.InvokeJoin, and
+        // NKMUnitTempletBase.Join is the only code anywhere that assigns
+        // StatTemplet -- it reads NKMUnitManager.GetUnitStatTemplet(m_UnitID)
+        // and stores the result. The stat tables themselves load fine (NKCInit
+        // does that before the cut), so the templets are simply never linked to
+        // them. Run the join pass for this one container, the same way
+        // NKMUnitManager.ReloadFromLUA does after it reloads the stat tables.
+        //
+        // Do NOT reload the stat tables before this. NKCInit already loads all
+        // four LUA_UNIT_STAT_TEMPLET* files (before the cut) and that is
+        // sufficient -- this joins against them directly. Calling
+        // NKMUnitManager.LoadFromLUA again to "refresh" them is actively harmful:
+        // it opens by Clear()ing four statics, two of which
+        // (m_dicNKMUnitTempletStrID, m_dicNKMUnitTempletID) are the working unit
+        // templet dictionaries NKCInit populated.
+        //
+        // Why this matters at runtime, since it is easy to mistake for cosmetic:
+        // NKMUnit.IsBuffAllowed dereferences StatTemplet to read respawn cost,
+        // but only for buffs carrying an m_AffectCostRange (a {min,max} pair on
+        // the buff templet, LUA_BUFF_TEMPLET2). Buffs without that field never
+        // reach the branch -- which is why BUFF_OPR_SYSOP worked even while
+        // every StatTemplet was null, and why the breakage looked selective.
+        //
+        // Buffs with the field are gated in tiers, e.g. LEEJISOO:
+        //   DEBUFF_OPR_JISOO_DAMAGE_INCREASE        {1,4}
+        //   DEBUFF_OPR_JISOO_DAMAGE_INCREASE_COST5  {5,10}
+        // Both tiers start at min=1, so a unit reporting cost 0 matches NEITHER.
+        // Substituting a default-constructed NKMUnitStatTemplet does not degrade
+        // such a command to a weaker tier -- it silently applies nothing while
+        // still reporting success. Only a real linked templet makes these work.
+        //
+        // Join also fills BaseUnit, UnitMissionTemplets and ExpTable. The latter
+        // two come from containers this host never loads (their loads are also
+        // past the cut), so Join records them via NKMTempletError.Add -- a list
+        // that only Validate() ever reads, and Validate() is past the cut too.
+        // Its Log.ErrorAndExit calls are no-ops here (see PatchUnityLogging).
+        private string JoinUnitTempletBases()
+        {
+            try
+            {
+                var templetType = GetType("NKM.Templet.NKMUnitTempletBase");
+                var containerType = GetType("NKM.Templet.Base.NKMTempletContainer`1").MakeGenericType(templetType);
+                var join = containerType.GetMethod("Join", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+                if (join == null) return "unitTempletJoin=no-join-method";
+                join.Invoke(null, null);
+                return "unitTempletJoin=ok";
+            }
+            catch (Exception ex)
+            {
+                return "unitTempletJoin=error:" + ex.GetBaseException().Message;
+            }
+        }
+
+        // Linkage alone does not prove the stats are real: a unit linked to a
+        // default-constructed NKMUnitStatTemplet reads as linked but is all
+        // zeroes. Sample the highest-HP unit so the warmup line shows whether
+        // real table values are in play or the host is running on blanks.
+        public string DescribeStatTempletSample()
+        {
+            try
+            {
+                var templetType = GetType("NKM.Templet.NKMUnitTempletBase");
+                var containerType = GetType("NKM.Templet.Base.NKMTempletContainer`1").MakeGenericType(templetType);
+                var values = containerType.GetProperty("Values", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+                var getter = templetType.GetProperty("StatTemplet", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (getter == null || values is not IEnumerable items) return "unavailable";
+
+                string? best = null;
+                double bestHp = -1;
+                var nonZero = 0;
+                var linked = 0;
+                foreach (var item in items)
+                {
+                    var stat = getter.GetValue(item);
+                    if (stat == null) continue;
+                    linked += 1;
+                    var statData = GetFieldValue(stat, "m_StatData");
+                    var hp = ReadStatValue(statData, "NST_HP");
+                    var atk = ReadStatValue(statData, "NST_ATK");
+                    if (hp > 0 || atk > 0) nonZero += 1;
+                    if (hp > bestHp)
+                    {
+                        bestHp = hp;
+                        best = $"{GetFieldValue(item, "m_UnitStrID")} hp={hp} atk={atk} respawnCost={GetFieldValue(stat, "m_RespawnCost")}";
+                    }
+                }
+                return $"nonZero={nonZero}/{linked} max[{best ?? "none"}]";
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.GetBaseException().Message;
+            }
+        }
+
+        // The Lua "m_Stat" table lands in NKMStatData's private m_StatBase, which
+        // is only reachable through GetStatBase(NKM_STAT_TYPE).
+        private double ReadStatValue(object? statData, string statName)
+        {
+            if (statData == null) return 0;
+            try
+            {
+                var statType = GetType("NKM.NKM_STAT_TYPE");
+                var get = statData.GetType().GetMethod("GetStatBase", BindingFlags.Public | BindingFlags.Instance, null, [statType], null);
+                if (get == null) return 0;
+                return Convert.ToDouble(get.Invoke(statData, [Enum.Parse(statType, statName)]) ?? 0, CultureInfo.InvariantCulture);
+            }
+            catch { return 0; }
+        }
+
+        public string DescribeStatTempletLinkage()
+        {
+            try
+            {
+                var templetType = GetType("NKM.Templet.NKMUnitTempletBase");
+                var containerType = GetType("NKM.Templet.Base.NKMTempletContainer`1").MakeGenericType(templetType);
+                var values = containerType.GetProperty("Values", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+                if (values is not IEnumerable items) return "no-values";
+                var getter = templetType.GetProperty("StatTemplet", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (getter == null) return "no-StatTemplet-property";
+                var byType = new Dictionary<string, (int linked, int total)>();
+                foreach (var item in items)
+                {
+                    var type = GetFieldValue(item, "m_NKM_UNIT_TYPE")?.ToString() ?? "?";
+                    byType.TryGetValue(type, out var counts);
+                    var isLinked = getter.GetValue(item) != null;
+                    byType[type] = (counts.linked + (isLinked ? 1 : 0), counts.total + 1);
+                }
+                return string.Join(" ", byType.OrderBy(kv => kv.Key)
+                    .Select(kv => $"{kv.Key}={kv.Value.linked}/{kv.Value.total}"));
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.GetBaseException().Message;
+            }
+        }
+
+        private string TryLoadTempletTable(string templetTypeName, string parserName, string bundle, string file, string table)
+        {
+            try
+            {
+                var templetType = GetType(templetTypeName);
+                var luaType = GetType("NKM.NKMLua");
+                var containerType = GetType("NKM.Templet.Base.NKMTempletContainer`1").MakeGenericType(templetType);
+                var parserMethod = templetType.GetMethod(
+                    parserName,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                    null,
+                    [luaType],
+                    null);
+                if (parserMethod == null) return "no-parser";
+                var funcType = typeof(Func<,>).MakeGenericType(luaType, templetType);
+                var parser = Delegate.CreateDelegate(funcType, parserMethod);
+                var load = containerType.GetMethod(
+                    "Load",
+                    BindingFlags.Public | BindingFlags.Static,
+                    null,
+                    [typeof(string), typeof(string), typeof(string), funcType],
+                    null);
+                if (load == null) return "no-load-method";
+                load.Invoke(null, [bundle, file, table, parser]);
+                return "ok";
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.GetBaseException().Message;
+            }
+        }
+
+        private string TryLoadTacticalCommandTable()
+        {
+            try
+            {
+                var manager = GetType("NKM.NKMTacticalCommandManager");
+                var load = manager.GetMethod(
+                    "LoadFromLUA",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                    null,
+                    [typeof(string)],
+                    null);
+                if (load == null) return "no-load-method";
+                load.Invoke(null, ["LUA_TACTICAL_COMMAND_TEMPLET"]);
+                return "ok";
+            }
+            catch (Exception ex)
+            {
+                return "error:" + ex.GetBaseException().Message;
+            }
         }
 
         private void LoadOptionalStaticTable(string typeName, string methodName)
@@ -4134,6 +4428,49 @@ internal static class ManagedCombatBridge
             if (leaderUid > 0) SetField(teamA, "m_LeaderUnitUID", leaderUid);
 
             RefreshTeamDeck(gameData, teamA, resetDeck: true);
+        }
+
+        // The client renders the in-battle operator panel from
+        // NKMGameTeamData.m_Operator, and the managed server reads the same field
+        // for operator skills. Neither the captured 804 template nor
+        // ApplyPlayerDeckTeamA populates it, so build it from the player's deck.
+        public void ApplyPlayerOperatorTeamA(object gameData, PlayerDeckData? playerDeck)
+        {
+            if (playerDeck == null || playerDeck.OperatorId <= 0) return;
+
+            var teamA = GetField(gameData, "m_NKMGameTeamDataA");
+            if (teamA == null) return;
+
+            var op = Create("NKM.NKMOperator");
+            SetField(op, "id", playerDeck.OperatorId);
+            SetField(op, "uid", ParseLong(playerDeck.OperatorUid));
+            SetField(op, "level", Math.Max(1, playerDeck.OperatorLevel));
+            SetField(op, "exp", Math.Max(0, playerDeck.OperatorExp));
+            SetField(op, "bLock", playerDeck.OperatorLocked);
+            SetField(op, "mainSkill", CreateOperatorSkill(playerDeck.OperatorMainSkill));
+            SetField(op, "subSkill", CreateOperatorSkill(playerDeck.OperatorSubSkill));
+            SetField(op, "fromContract", playerDeck.OperatorFromContract);
+            SetField(teamA, "m_Operator", op);
+
+            // The captured 804 carries the tactical command of whichever operator
+            // was equipped when the capture was taken, and nothing ever clears it:
+            // NKMGame.SetDefaultTacticalCommand is a no-op and AddTacticalCommand
+            // only appends. Left alone, the client receives the stale command and
+            // then appends the real one on top of it. Clear it so exactly one
+            // entry survives -- rebuilt here if the operator skill templet
+            // resolves, otherwise by the client's own SetDefaultTacticalCommand.
+            ClearCollectionField(teamA, "m_listTacticalCommandData");
+        }
+
+        private object? CreateOperatorSkill(PlayerOperatorSkillData? skill)
+        {
+            if (skill == null || skill.Id <= 0) return null;
+            var value = Create("NKM.NKMOperatorSkill");
+            SetField(value, "id", skill.Id);
+            // NKMOperatorSkill.level is a byte; ConvertForField has no byte case.
+            SetField(value, "level", (byte)Math.Clamp(skill.Level, 1, 255));
+            SetField(value, "exp", Math.Max(0, skill.Exp));
+            return value;
         }
 
         public void ApplyPlayerDeckFreeSlotsTeamA(
@@ -5110,6 +5447,7 @@ internal static class ManagedCombatBridge
                 $"errorCode={GetField(packet, "errorCode")}",
                 $"gameUID={GetField(gameData, "m_GameUID")} gameUnitUIDIndex={GetField(gameData, "m_GameUnitUIDIndex")} local={GetField(gameData, "m_bLocal")}",
                 $"gameType={GetField(gameData, "m_NKM_GAME_TYPE")} dungeonID={GetField(gameData, "m_DungeonID")} raidUID={GetField(gameData, "m_RaidUID")} mapID={GetField(gameData, "m_MapID")} teamASupply={GetField(gameData, "m_TeamASupply")} teamBLevelFix={GetField(gameData, "m_TeamBLevelFix")} doubleCostTime={GetField(gameData, "m_fDoubleCostTime")}",
+                $"templetContainers: {DescribeTempletContainerCounts()} tableLoad[{OperatorTableLoadStatus}] statTemplet[{DescribeStatTempletLinkage()}]",
                 $"teamA={DescribeTeam(GetField(gameData, "m_NKMGameTeamDataA"))}",
                 $"teamB={DescribeTeam(GetField(gameData, "m_NKMGameTeamDataB"))}"
             };
@@ -5957,12 +6295,104 @@ internal static class ManagedCombatBridge
                 $"user={GetField(team, "m_user_uid")}",
                 $"leader={GetField(team, "m_LeaderUnitUID")}",
                 $"ship={DescribeUnit(GetField(team, "m_MainShip"))}",
+                $"operator={DescribeOperator(GetField(team, "m_Operator"))}",
+                $"operatorUnits={DescribeUnitList(GetField(team, "m_listOperatorUnitData"))}",
+                $"tacticalCommands={DescribeTacticalCommands(GetField(team, "m_listTacticalCommandData"))}",
                 $"units={DescribeUnitList(GetField(team, "m_listUnitData"))}",
                 $"events={DescribeUnitList(GetField(team, "m_listEvevtUnitData"))}",
                 $"dynamic={CountCollection(GetField(team, "m_listDynamicRespawnUnitData"))}",
                 $"env={CountCollection(GetField(team, "m_listEnvUnitData"))}",
                 $"deck={DescribeDeck(GetField(team, "m_DeckData"))}"
             });
+        }
+
+        private string DescribeOperator(object? op)
+        {
+            if (op == null) return "null";
+            return $"{GetField(op, "id")}/{GetField(op, "uid")}" +
+                $" lv={GetField(op, "level")}" +
+                $" main={DescribeOperatorSkill(GetField(op, "mainSkill"))}" +
+                $" sub={DescribeOperatorSkill(GetField(op, "subSkill"))}" +
+                $" tcResolve=[{DescribeTacticalCommandResolution(op)}]";
+        }
+
+        private string DescribeOperatorSkill(object? skill)
+        {
+            if (skill == null) return "null";
+            return $"{GetField(skill, "id")}:lv{GetField(skill, "level")}";
+        }
+
+        // Diagnostic for the AddTacticalCommand guard chain: an operator only
+        // yields a tactical command when its main-skill templet resolves, is
+        // OperatorSkillType 0, and names a tactical command templet.
+        private string DescribeTacticalCommandResolution(object? op)
+        {
+            if (op == null) return "no-operator";
+            try
+            {
+                var mainSkill = GetField(op, "mainSkill");
+                if (mainSkill == null) return "no-main-skill";
+                var skillId = Convert.ToInt32(GetField(mainSkill, "id") ?? 0, CultureInfo.InvariantCulture);
+                var skillTempletType = GetType("NKM.NKMOperatorSkillTemplet");
+                var find = FindMethod(skillTempletType, "Find", typeof(int))
+                    ?? skillTempletType.GetMethod("Find", BindingFlags.Public | BindingFlags.Static, null, [typeof(int)], null);
+                if (find == null) return "no-Find-method";
+                var templet = find.Invoke(null, [skillId]);
+                if (templet == null) return $"templet-not-found:{skillId}";
+                var skillType = GetField(templet, "m_OperSkillType");
+                var target = GetField(templet, "m_OperSkillTarget") as string;
+                var manager = GetType("NKM.NKMTacticalCommandManager");
+                var byStrId = manager.GetMethod("GetTacticalCommandTempletByStrID", BindingFlags.Public | BindingFlags.Static | BindingFlags.NonPublic, null, [typeof(string)], null);
+                var tc = byStrId == null ? null : byStrId.Invoke(null, [target]);
+                return $"skillType={skillType} target={target ?? "null"} tcTemplet={(tc == null ? "null" : GetField(tc, "m_TCID")?.ToString())}";
+            }
+            catch (Exception ex)
+            {
+                return $"error:{ex.GetBaseException().Message}";
+            }
+        }
+
+        public string DescribeTempletContainerCounts()
+        {
+            var names = new[]
+            {
+                "NKM.Templet.NKMUnitTempletBase",
+                "NKM.NKMUnitStatTemplet",
+                "NKM.NKMOperatorSkillTemplet",
+                "NKM.NKMTacticalCommandTemplet",
+            };
+            var parts = new List<string>();
+            foreach (var name in names)
+            {
+                parts.Add($"{name.Split('.')[^1]}={CountTempletContainer(name)}");
+            }
+            return string.Join(" ", parts);
+        }
+
+        private string CountTempletContainer(string templetTypeName)
+        {
+            try
+            {
+                var templetType = GetType(templetTypeName);
+                var containerType = GetType("NKM.Templet.Base.NKMTempletContainer`1").MakeGenericType(templetType);
+                var keys = containerType.GetProperty("Keys", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                    ?.GetValue(null);
+                if (keys is not IEnumerable enumerable) return "no-keys";
+                return enumerable.Cast<object>().Count().ToString(CultureInfo.InvariantCulture);
+            }
+            catch (Exception ex)
+            {
+                return $"error:{ex.GetBaseException().Message}";
+            }
+        }
+
+        private string DescribeTacticalCommands(object? commands)
+        {
+            if (commands is not IEnumerable items) return "null";
+            var values = items.Cast<object>()
+                .Select(item => $"tcid={GetField(item, "m_TCID")}:lv{GetField(item, "m_Level")}")
+                .ToList();
+            return $"{values.Count}[{string.Join(";", values)}]";
         }
 
         private string DescribeDeck(object? deck)

@@ -201,9 +201,23 @@ function buildPlayerDeckForGameLoad(user, req = {}, options = {}) {
     operatorUid: operator ? String(toBigInt(operator.uid || operator.operatorUid || 0)) : "0",
     operatorId: operator ? Number(operator.id || operator.unitId || 0) : 0,
     operatorLevel: operator ? Number(operator.level || 1) : 1,
+    operatorExp: operator ? Number(operator.exp || 0) : 0,
+    operatorLocked: operator ? Boolean(operator.locked) : false,
+    operatorFromContract: operator ? Boolean(operator.fromContract) : false,
+    // The combat host rebuilds NKMOperator from these; the client refuses to
+    // build the in-battle tactical command when mainSkill is missing.
+    operatorMainSkill: buildPlayerDeckOperatorSkill(operator && operator.mainSkill),
+    operatorSubSkill: buildPlayerDeckOperatorSkill(operator && operator.subSkill),
     equipItems,
     units,
   };
+}
+
+function buildPlayerDeckOperatorSkill(skill) {
+  if (!skill || typeof skill !== "object") return null;
+  const id = Number(skill.id || 0);
+  if (!(id > 0)) return null;
+  return { id, level: Math.max(1, Number(skill.level || 1)), exp: Math.max(0, Number(skill.exp || 0)) };
 }
 
 function normalizeAllowedUnitSlots(slots) {
