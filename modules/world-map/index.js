@@ -1974,6 +1974,19 @@ function buildDiveAssistUnits(user, dive, activeDeckIndex, options = {}) {
   return assistUnits;
 }
 
+// Each dive artifact's effect is a battle condition: LUA_DIVE_ARTIFACT rows
+// carry m_RefBattleCondition_ID, and 112 of the 116 artifacts reference one (the
+// other four are resource turn-ins with a return reward instead). Nothing ever
+// passed them to the battle, so collected artifacts had no effect in combat.
+function buildDiveArtifactBattleConditionIds(dive) {
+  const held = uniquePositiveInts((dive && dive.player && dive.player.base && dive.player.base.artifacts) || []);
+  if (!held.length) return [];
+  const byId = getTables().artifactsById;
+  return uniquePositiveInts(
+    held.map((artifactID) => positiveInt((byId.get(artifactID) || {}).m_RefBattleCondition_ID))
+  );
+}
+
 function prepareDiveGameLoad(user, req = {}, options = {}) {
   const dive = getActiveDive(user, options);
   if (!dive) return null;
@@ -2006,6 +2019,7 @@ function prepareDiveGameLoad(user, req = {}, options = {}) {
     targetEnemyLevel,
     teamBLevelAdd,
     assistUnits: buildDiveAssistUnits(user, dive, deckIndex, options),
+    battleConditionIds: buildDiveArtifactBattleConditionIds(dive),
   };
 }
 
