@@ -45,6 +45,9 @@ public sealed class StageData
     public bool UsesHybridEventDeck { get; set; }
     public bool EventDeckFreeShipSlot { get; set; }
     public List<int> BattleConditionIds { get; set; } = [];
+    // Condition id -> level. m_BattleConditionIDs is id->level and the level
+    // scales the effect; absent or 0 means level 1.
+    public Dictionary<int, int> BattleConditionLevels { get; set; } = [];
     public int FierceBasePoint { get; set; }
     public int FierceMaxDamagePoint { get; set; }
     public int FierceMaxTimePoint { get; set; }
@@ -167,6 +170,9 @@ public sealed class DynamicGameState
     public int PhaseId { get; set; }
     public int PhaseIndex { get; set; }
     public List<int> BattleConditionIds { get; set; } = [];
+    // Condition id -> level. m_BattleConditionIDs is id->level and the level
+    // scales the effect; absent or 0 means level 1.
+    public Dictionary<int, int> BattleConditionLevels { get; set; } = [];
     public int FierceBasePoint { get; set; }
     public int FierceMaxDamagePoint { get; set; }
     public int FierceMaxTimePoint { get; set; }

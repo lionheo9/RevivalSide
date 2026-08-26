@@ -3325,10 +3325,16 @@ function buildDynamicGameLoadPayload(socket, req, stage) {
     positiveInt(req.fierceBossId || req.fierceBossID || req.bossId) > 0;
   const seedGameLoadTemplate = !activeStage.ignoreGameLoadTemplate && !nativeTutorialLoad && (!usesEventDeck || fierceLoad);
   const battleConditionIds = resolveGameLoadBattleConditionIds(activeStage, req, user);
+  const battleConditionLevels = resolveGameLoadBattleConditionLevels(
+    { ...activeStage, ...(Array.isArray(battleConditionIds) ? { battleConditionIds } : {}) },
+    req,
+    user
+  );
   const fierceScorePlan = buildFierceScorePlanForStage(activeStage, req, user);
   const stageForBattle = {
     ...activeStage,
     ...(Array.isArray(battleConditionIds) ? { battleConditionIds } : {}),
+    ...(battleConditionLevels ? { battleConditionLevels } : {}),
     ...fierceScorePlan,
   };
   // Stage data enters combat-handler here, then the listener wraps the resulting
@@ -3368,6 +3374,7 @@ function buildDynamicGameLoadPayload(socket, req, stage) {
     if (activeStage.diveStageID || (req && req.diveStageID)) replay.dynamicGame.diveStageID = Number(activeStage.diveStageID || req.diveStageID || 0);
     if (activeStage.miscMode) replay.dynamicGame.miscMode = String(activeStage.miscMode || "");
     if (Array.isArray(battleConditionIds)) replay.dynamicGame.battleConditionIds = battleConditionIds;
+    if (battleConditionLevels) replay.dynamicGame.battleConditionLevels = battleConditionLevels;
     Object.assign(replay.dynamicGame, fierceScorePlan);
     replay.dynamicGame.isTryAssist = Boolean(req && req.isTryAssist);
   }
@@ -3389,7 +3396,11 @@ function buildDynamicGameLoadPayload(socket, req, stage) {
       patchStageFields: !replay.dynamicGame.tutorial || Number(replay.dynamicGame.stageID) !== 11211,
     });
   if (replay.dynamicGame && Array.isArray(replay.dynamicGame.battleConditionIds)) {
-    payload = patchGameLoadAckBattleConditionIds(payload, replay.dynamicGame.battleConditionIds);
+    payload = patchGameLoadAckBattleConditionIds(
+      payload,
+      replay.dynamicGame.battleConditionIds,
+      replay.dynamicGame.battleConditionLevels
+    );
     if (replay.managedGameLoadAckPayload) replay.managedGameLoadAckPayload = payload;
   }
   combatHandler.attachGameLoadUnitPools(replay, stageForBattle, payload);
@@ -5089,7 +5100,10 @@ function buildGameLoadAck(data = {}) {
       );
     }
     if (Array.isArray(data.battleConditionIds) && spans.battleConditionIds) {
-      replacements.push({ ...spans.battleConditionIds, payload: writeIntIntMap(battleConditionLevelEntries(data.battleConditionIds)) });
+      replacements.push({
+        ...spans.battleConditionIds,
+        payload: writeIntIntMap(battleConditionLevelEntries(data.battleConditionIds, data.battleConditionLevels)),
+      });
     }
     replacements.sort((a, b) => b.start - a.start);
 
@@ -5103,13 +5117,18 @@ function buildGameLoadAck(data = {}) {
   }
 }
 
-function patchGameLoadAckBattleConditionIds(payload, battleConditionIds) {
+function patchGameLoadAckBattleConditionIds(payload, battleConditionIds, battleConditionLevels = null) {
   if (!payload || !Array.isArray(battleConditionIds)) return payload;
   try {
     const raw = Buffer.from(payload);
     const spans = getGameLoadAckPatchSpans(raw);
     if (!spans.battleConditionIds) return raw;
-    return replaceBufferRange(raw, spans.battleConditionIds.start, spans.battleConditionIds.end, writeIntIntMap(battleConditionLevelEntries(battleConditionIds)));
+    return replaceBufferRange(
+      raw,
+      spans.battleConditionIds.start,
+      spans.battleConditionIds.end,
+      writeIntIntMap(battleConditionLevelEntries(battleConditionIds, battleConditionLevels))
+    );
   } catch (err) {
     console.log(`[dynamic-game-load] battle-condition patch failed: ${err.message}`);
     return payload;
@@ -5119,6 +5138,12 @@ function patchGameLoadAckBattleConditionIds(payload, battleConditionIds) {
 function resolveGameLoadBattleConditionIds(stage = {}, req = {}, user = null) {
   const gameType = Number(stage.gameType || (req && req.gameType) || 0);
   const bossId = positiveInt(stage.fierceBossId || req.fierceBossId || req.fierceBossID || req.bossId);
+  // Trim resolves its conditions from the dungeon row in classifyMiscDungeon;
+  // hand them straight back so replay.dynamicGame.battleConditionIds is set and
+  // both the managed host and the payload patch see them.
+  if (String(stage.miscMode || "") === "trim" || gameType === NGT_TRIM) {
+    return uniquePositiveIntList(stage.battleConditionIds);
+  }
   if (String(stage.miscMode || "") !== "fierce" && gameType !== NGT_FIERCE && !bossId) return null;
   let resolvedBossId = bossId;
   if (!resolvedBossId) {
@@ -5987,8 +6012,36 @@ function uniquePositiveIntList(values) {
   return output;
 }
 
-function battleConditionLevelEntries(values) {
-  return uniquePositiveIntList(values).map((battleConditionId) => [battleConditionId, 1]);
+// m_BattleConditionIDs is a Dictionary<int,int> of condition id -> LEVEL, and the
+// level is what scales the effect: DEBUFF_BC_TRIM_VOLCANO_HP_REGEN carries
+// m_StatValue1 -120 with m_StatAddPerLevel1 -25, so a run pinned to level 1
+// drains 1.2%/s no matter which dimension level the player picked.
+function battleConditionLevelEntries(values, levels = null) {
+  const levelById = levels && typeof levels === "object" ? levels : null;
+  return uniquePositiveIntList(values).map((battleConditionId) => [
+    battleConditionId,
+    Math.max(1, positiveInt(levelById && levelById[battleConditionId]) || 1),
+  ]);
+}
+
+// The level the player actually selected for the active dimension run.
+// classifyMiscDungeon cannot supply it: it only sees the dungeon row, whose
+// TrimLevel_Low is the bottom of the band (15 for a 15-20 dungeon), not the
+// chosen level.
+function getActiveTrimLevel(user) {
+  const trim = user && user.miscStages && user.miscStages.trim && user.miscStages.trim.current;
+  return Math.max(0, positiveInt(trim && trim.trimLevel));
+}
+
+function resolveGameLoadBattleConditionLevels(stage = {}, req = {}, user = null) {
+  const ids = uniquePositiveIntList(stage.battleConditionIds);
+  if (!ids.length) return null;
+  const isTrim = String(stage.miscMode || "") === "trim" || Number(stage.gameType || 0) === NGT_TRIM;
+  if (!isTrim) return null;
+  const trimLevel = getActiveTrimLevel(user) || Math.max(1, positiveInt(stage.trimLevel) || 1);
+  const levels = {};
+  for (const id of ids) levels[id] = trimLevel;
+  return levels;
 }
 
 function getBattleConditionIdByStrId(strId) {

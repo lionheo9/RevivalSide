@@ -1059,7 +1059,7 @@ internal static class ManagedCombatBridge
             }
             runtime.ApplyDiveEnemyLevel(gameData, data.Stage, dynamicGame);
             runtime.ApplyGameType(gameData, dynamicGame);
-            runtime.ApplyBattleConditionIds(gameData, dynamicGame.BattleConditionIds);
+            runtime.ApplyBattleConditionIds(gameData, dynamicGame.BattleConditionIds, dynamicGame.BattleConditionLevels);
             var eventDeckId = data.Stage?.EventDeckId ?? dynamicGame.DungeonID;
             var usesEventDeck = ShouldApplyEventDeck(dynamicGame.StageID, dynamicGame.DungeonID, eventDeckId);
             var usesTutorialEventDeck = ShouldApplyTutorialEventDeckTeamA(dynamicGame.StageID, dynamicGame.DungeonID, eventDeckId);
@@ -1119,7 +1119,7 @@ internal static class ManagedCombatBridge
             runtime.ClearTeamAUnitOwnersForGameLoadAck(gameData, data.Stage?.PlayerDeck);
             runtime.ClearTeamBUnitOwnersForGameLoadAck(gameData, data.Stage?.PlayerDeckB);
             runtime.ApplyGameType(gameData, dynamicGame);
-            runtime.ApplyBattleConditionIds(gameData, dynamicGame.BattleConditionIds);
+            runtime.ApplyBattleConditionIds(gameData, dynamicGame.BattleConditionIds, dynamicGame.BattleConditionLevels);
             // The Unity client builds its unit pool from GAME_LOAD_ACK. Send the
             // same gameData that NKCGameServerLocal just mutated so runtime
             // gameUnitUIDs resolve to the same unit/team on both sides.
@@ -4343,7 +4343,10 @@ internal static class ManagedCombatBridge
             SetField(gameData, "m_TeamBLevelFix", stage?.TeamBLevelFix ?? 0);
         }
 
-        public void ApplyBattleConditionIds(object gameData, IEnumerable<int>? battleConditionIds)
+        public void ApplyBattleConditionIds(
+            object gameData,
+            IEnumerable<int>? battleConditionIds,
+            IReadOnlyDictionary<int, int>? battleConditionLevels = null)
         {
             var dictionary = GetField(gameData, "m_BattleConditionIDs");
             if (dictionary is not IDictionary battleConditions) return;
@@ -4351,7 +4354,16 @@ internal static class ManagedCombatBridge
             battleConditions.Clear();
             foreach (var battleConditionId in (battleConditionIds ?? Enumerable.Empty<int>()).Where(id => id > 0).Distinct())
             {
-                battleConditions[battleConditionId] = 1;
+                // The value is the condition's LEVEL, not a flag. Pinning it to 1
+                // left every level-scaled condition at its base value.
+                var level = 1;
+                if (battleConditionLevels != null
+                    && battleConditionLevels.TryGetValue(battleConditionId, out var configured)
+                    && configured > 0)
+                {
+                    level = configured;
+                }
+                battleConditions[battleConditionId] = level;
             }
         }
 
@@ -4946,7 +4958,7 @@ internal static class ManagedCombatBridge
             SetField(gameData, "m_TeamASupply", (byte)2);
             SetField(gameData, "m_bBossDungeon", false);
             ApplyGameType(gameData, dynamicGame);
-            ApplyBattleConditionIds(gameData, dynamicGame.BattleConditionIds);
+            ApplyBattleConditionIds(gameData, dynamicGame.BattleConditionIds, dynamicGame.BattleConditionLevels);
 
             var eventDeckId = data.Stage?.EventDeckId ?? dynamicGame.DungeonID;
             if (ShouldApplyTutorialEventDeckTeamA(dynamicGame.StageID, dynamicGame.DungeonID, eventDeckId))
