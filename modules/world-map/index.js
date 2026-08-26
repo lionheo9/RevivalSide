@@ -1925,6 +1925,37 @@ function suicideDiveSquad(user, deckIndex, options = {}) {
   return { dive, syncData: { updatedSquads: dive.player.squads[key] ? [dive.player.squads[key]] : [] } };
 }
 
+// Dive's free reinforcement slot. The squads the player is not currently
+// fielding contribute their leaders, and the game deploys them one at a time as
+// each timer elapses (NKMGameServerHost.GetNextAutoRespawnIndexAssist walks
+// m_listAssistUnitData in order, so the order here is the order they arrive).
+// Squads that are wiped or otherwise unavailable are skipped.
+function buildDiveAssistUnits(user, dive, activeDeckIndex, options = {}) {
+  const squads = (dive && dive.player && dive.player.squads) || {};
+  const assistUnits = [];
+  const deckIndexes = Object.values(squads)
+    .filter((squad) => squad && Number(squad.state || 0) === 0 && Number(squad.curHp || 0) > 0)
+    .map((squad) => Number(squad.deckIndex || 0))
+    .filter((deckIndex) => deckIndex !== Number(activeDeckIndex))
+    .sort((left, right) => left - right);
+
+  for (const deckIndex of deckIndexes) {
+    let deck = null;
+    try {
+      deck = buildPlayerDeckForGameLoad(user, { selectDeckIndex: deckIndex });
+    } catch (_) {
+      deck = null;
+    }
+    const units = deck && Array.isArray(deck.units) ? deck.units : [];
+    if (!units.length) continue;
+    const leader =
+      units.find((unit) => unit && String(unit.unitUid) === String(deck.leaderUnitUid)) || units[0];
+    if (!leader) continue;
+    assistUnits.push({ ...leader, slotIndex: assistUnits.length });
+  }
+  return assistUnits;
+}
+
 function prepareDiveGameLoad(user, req = {}, options = {}) {
   const dive = getActiveDive(user, options);
   if (!dive) return null;
@@ -1956,6 +1987,7 @@ function prepareDiveGameLoad(user, req = {}, options = {}) {
     baseEnemyLevel,
     targetEnemyLevel,
     teamBLevelAdd,
+    assistUnits: buildDiveAssistUnits(user, dive, deckIndex, options),
   };
 }
 

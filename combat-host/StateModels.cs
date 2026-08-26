@@ -90,6 +90,11 @@ public sealed class PlayerDeckData
     public PlayerOperatorSkillData? OperatorSubSkill { get; set; }
     public List<PlayerEquipItemData> EquipItems { get; set; } = [];
     public List<PlayerUnitData> Units { get; set; } = [];
+    // Dive's free reinforcement slot. NKMGameTeamData.m_listAssistUnitData is
+    // what NKCGameHud.SetAssistDeck renders and what
+    // NKMGameServerHost.GetNextAutoRespawnIndexAssist walks in order, so the
+    // leaders of the squads that are not currently deployed go here.
+    public List<PlayerUnitData> AssistUnits { get; set; } = [];
 }
 
 public sealed class PlayerOperatorSkillData
