@@ -1942,7 +1942,16 @@ function buildDiveAssistUnits(user, dive, activeDeckIndex, options = {}) {
   for (const deckIndex of deckIndexes) {
     let deck = null;
     try {
-      deck = buildPlayerDeckForGameLoad(user, { selectDeckIndex: deckIndex });
+      // diveStageID matters: resolveDeckIndexForGameLoad routes to
+      // DECK_TYPE_DIVE only when it is present. Without it the lookup falls
+      // through to the player's daily/normal decks, which are a different set
+      // of teams entirely — that produced reinforcements from the wrong roster
+      // and could hand back a unit already fielded by the active squad, which
+      // then could not deploy.
+      deck = buildPlayerDeckForGameLoad(user, {
+        selectDeckIndex: deckIndex,
+        diveStageID: positiveInt(dive && dive.floor && dive.floor.stageID),
+      });
     } catch (_) {
       deck = null;
     }
