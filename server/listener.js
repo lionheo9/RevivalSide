@@ -5142,7 +5142,12 @@ function resolveGameLoadBattleConditionIds(stage = {}, req = {}, user = null) {
   // Trim resolves its conditions from the dungeon row in classifyMiscDungeon;
   // hand them straight back so replay.dynamicGame.battleConditionIds is set and
   // both the managed host and the payload patch see them.
-  if (String(stage.miscMode || "") === "trim" || gameType === NGT_TRIM) {
+  if (
+    String(stage.miscMode || "") === "trim" ||
+    gameType === NGT_TRIM ||
+    String(stage.miscMode || "") === "dive" ||
+    gameType === NGT_DIVE
+  ) {
     return uniquePositiveIntList(stage.battleConditionIds);
   }
   if (String(stage.miscMode || "") !== "fierce" && gameType !== NGT_FIERCE && !bossId) return null;

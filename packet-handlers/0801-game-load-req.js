@@ -73,6 +73,9 @@ module.exports = {
         teamBLevelFix: 0,
         tutorial: false,
         cutsceneOnly: false,
+        // The artifacts the player has collected this run; each one's effect is
+        // a battle condition from LUA_DIVE_ARTIFACT.m_RefBattleCondition_ID.
+        battleConditionIds: diveGameLoad.battleConditionIds || [],
       };
       console.log(
         `[game-load:dive] diveStageID=${diveGameLoad.diveStageID} dungeonID=${diveGameLoad.dungeonID} deck=${diveGameLoad.deckIndex} enemyLevel=${diveGameLoad.targetEnemyLevel} baseLevel=${diveGameLoad.baseEnemyLevel} levelAdd=${diveGameLoad.teamBLevelAdd}`
