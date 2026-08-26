@@ -169,7 +169,13 @@ module.exports = [
         `[TRIM_DUNGEON_SKIP_ACK] trimId=${req.trimId} trimLevel=${req.trimLevel} skipCount=${req.skipCount} payloadSize=${payload.length}`
       );
       ctx.sendGameResponse(socket, packet, TRIM_DUNGEON_SKIP_ACK, payload, "trim-dungeon-skip");
-      ctx.sendServerGamePacket(socket, 1242, ctx.buildTrimIntervalInfoNotPayload(socket.session && socket.session.user), "trim-interval-info");
+      // Deliberately no TRIM_INTERVAL_INFO_NOT (1242) here. Its first field is
+      // trimIntervalId and buildTrimIntervalInfoNotPayload hardcodes it to 0,
+      // which reads as "no trim week is running": the client answered a skip
+      // with "주간이 종료되었습니다. 월드맵으로 돌아갑니다" and bounced to the
+      // world map. TRIM_END_REQ sends the same packet, but there the client is
+      // already leaving the dimension, so the empty interval goes unnoticed.
+      // A skip changes no interval state, so there is nothing to notify.
       return true;
     },
   },
