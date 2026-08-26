@@ -298,7 +298,7 @@ backfills, is inert — all 8 handler call sites that send a captured payload ar
 gated behind `REPLAY_CAPTURED_GAME_FLOW && ctx.capturedGameFlow`, and
 `capturedGameFlow` is `null` when replay is off.
 
-### 5.5 The malformed local ACK (latent bug, workaround in place)
+### 5.5 The malformed local ACK (root cause found and fixed — see §12.2)
 
 After importing from capture 1, the locally built `JOIN_LOBBY_ACK` did not survive
 a round-trip through the client's deserializer:
@@ -322,12 +322,20 @@ and the builder correctly writes null.)
 [JOIN_LOBBY_ACK merge] official=1040319 local=499427 merged=1204580
 ```
 
-The builder was never fixed — capture 1's import produced a 499,525-byte local ACK
-that would not deserialize, capture 2's produces 499,427 bytes that does. Roughly
-98 bytes of account data decided it. The bug is **latent and could return** with
-different data, so `isLocalJoinLobbyAckUnusableError()` (`server/listener.js:9267`)
-stays as a safety net: if the local ACK is unparseable, serve the captured
-official one instead of a packet the client will reject.
+It returned, and the cause turned out to be exactly where the stack trace
+pointed. `NKMDiveGameData.diveUid` is an `Int64`, and world-map uids were
+generated as `userUid * 1000000n` — fine for the placeholder uid, ~375,000x over
+Int64 for an imported account. The overflowing value encodes to a 12-byte varint
+where 10 is the maximum, so `ReadRawVarInt64` desynced and the payload died at
+whatever field it landed on. Nothing exercised it until dive became functional,
+because `m_DiveGameData` had always been null. Fixed in §12.2.
+
+`isLocalJoinLobbyAckUnusableError()` stays as the safety net, and it is worth
+knowing what it costs: serving the captured official ACK hands the client a
+**stale reconnectKey**, the reconnect then resolves to `uid=1000000001`
+"LocalAdmin", and the player gets a level-1 account with tutorial boot templates
+until they restart. If that symptom ever reappears, the local ACK is malformed
+again — look for a new Int64 overflow first.
 
 ---
 
@@ -654,7 +662,7 @@ verified without a real session.
 - **Storage cap not carried in the ACK** — hence §6.2. Any other capacity-like
   field imported from a capture will show official-default values, not upgraded
   ones.
-- **Local ACK builder bug (§5.5)** — latent, worked around, not fixed.
+- **Local ACK builder (§5.5)** — root cause found and fixed (§12.2). The safety net stays; if it ever fires again, suspect a new Int64 overflow.
 - **`officialSnapshot` archived** — if a future tool needs it, it is at
   `server-data/official-snapshots/<uid>.json`, not inline in `users.json`.
 - **Capture completeness** — only what the client requested during those two
@@ -737,6 +745,13 @@ verified without a real session.
 | `captures/*.pcapng` | **irreplaceable** account captures (30 MB) |
 | `packet-handlers/0842-game-tactical-command-req.js` | operator skill activation (§8) — unlike the rest of this table, repo source that should be committed |
 
+Committed tooling added in §12:
+
+| Path | Purpose |
+| --- | --- |
+| `tools/recover-equip-presets.js` | rebuild equip presets from the captured 1039 (§12.5) |
+| `tools/check-trim-dungeon-skip.js` | guards packet 859 ownership + ACK shape; runs in `check:listener` |
+
 ### Modified tracked files — expect `git pull` conflicts
 
 ```
@@ -763,6 +778,22 @@ packet-handlers/1636-game-option-       persist options instead of only echoing
 tools/revivalside-launcher-backend.js   launchClient via cxstart
 ```
 
+Since the §12 merge, these also carry upstream feature code, not just macOS
+fixes — so a future `git pull` conflict here is expected to be substantial:
+
+```
+combat-host/ManagedCombatBridge.cs      battle-condition levels, assist units,
+                                        dungeon team-A units preserved
+combat-host/StateModels.cs              BattleConditionLevels, AssistUnits
+modules/world-map/index.js              uid bounds, dive deck set, dive artifact
+                                        conditions, DIVE_START cityID echo
+modules/misc-stages/handlers/           packet 859 TRIM_DUNGEON_SKIP_REQ
+  0000-1221-misc-stage-starts.js
+packet-handlers/0801-game-load-req.js   dive assist units + artifact conditions
+server/listener.js                      trim conditions and levels, trim skip
+                                        payload, dive condition passthrough
+```
+
 The shim and probe fixes in `combat-host/` are arguably upstreamable — they are
 platform-conditional in effect, not macOS-specific in code.
 
@@ -774,3 +805,158 @@ platform-conditional in effect, not macOS-specific in code.
 - `captures/official-login.pcapng.bak`
 
 The captures outrank all of these: they can regenerate `users.json` from scratch.
+
+---
+
+## 12. Upstream merge and game-mode work (2026-08-27)
+
+The fork's branches were merged in, then the dimension-trimming and dive modes
+they added were debugged against the real account.
+
+### 12.1 The repo has no shared history with its own branches
+
+`upstream/main` is a **single orphan commit** with no parents — a squashed
+snapshot. Every feature branch descends from a different root
+(`e7031bf5 Initial RevivalSide repo setup`, 95 commits). So `git merge` reports
+unrelated histories, and merging a branch *tip* reverts main's newer work.
+Cherry-pick the specific feature commits instead.
+
+`remote.upstream.fetch` was also pinned to `main` only, which is why the other
+branches were invisible:
+
+```bash
+git config --unset-all remote.upstream.fetch
+git config --add remote.upstream.fetch '+refs/heads/*:refs/remotes/upstream/*'
+```
+
+Merged: `feature/dive` (PR #28 — dive + dimension trimming), the private-PvP
+relay, and an imported-save achievement fix. Skipped: the Android/`kmp` commits
+(mobile), and `sqlite-migration-test` (a 288k-line checkpoint dump that deletes
+files main has).
+
+### 12.2 World-map uids must stay inside Int64
+
+`defaultNextUid` computed `userUid * 1000000n`. See §5.5 — this is the bug that
+made the account render as level 1 with the tutorial. Uids now fold the account
+into 1e12 before scaling, a stored cursor that fails the bound is re-seeded, and
+`normalizeDiveState` folds already-persisted dive uids so an existing save
+repairs itself on load.
+
+**Any new uid handed to the client must fit Int64.** That is the standing lesson.
+
+### 12.3 Dimension trimming
+
+`LUA_TRIM_DUNGEON` carries two battle-condition columns nobody read:
+
+| column | meaning |
+| --- | --- |
+| `TrimDungeonBC` | the dungeon's environmental effect — `BC_TRIM_JUNGLE_01` (41021) is the periodic heal on jungle mobs, `BC_TRIM_VOLCANO_01` (41011) the health degradation on volcano |
+| `TrimLevelBC` | `BC_TRIM_MOB_BUFF` (41000), the level-scaled mob buff |
+
+`classifyMiscDungeon`'s trim branch returned neither, so trim battles ran with an
+empty condition set. The fierce branch three lines above resolves its conditions
+the same way — that is the shape to copy.
+
+**`m_BattleConditionIDs` is a `Dictionary<int,int>` of id → LEVEL, and the level
+scales the effect.** Both writers pinned it to 1 (`battleConditionLevelEntries`
+emitted `[id, 1]`, and the host's `ApplyBattleConditionIds` assigned `= 1`), so
+`DEBUFF_BC_TRIM_VOLCANO_HP_REGEN` (`m_StatValue1` -120, `m_StatAddPerLevel1` -25)
+drained 1.20%/s at every dimension level. Confirmed in game: level 20 now drains
+5.95%/s, matching `value + addPerLevel * (level - 1)`.
+
+The level itself came from the dungeon row's `TrimLevel_Low` — the bottom of the
+band — so a level-20 run on a 15-20 dungeon resolved as 15. It now comes from
+`user.miscStages.trim.current.trimLevel`.
+
+**Volcano's third map spawns friendly units.** `NKM_BATTLE_TRIM_VOLCANO_1_3` has
+`m_listDungeonUnitRespawnA` with six `NKM_MOB_NORMAL_CHALLENGE_TRIM_TOWER_MISSILE`
+on team A; the first map has no team-A list, which is why only the third map felt
+impossible without them. `NKMDungeonManager.MakeGameTeamData` builds them into
+`m_listEvevtUnitData`, and `ApplyPlayerDeck` cleared that list a few lines later
+and refilled only `m_listUnitData`. Snapshot/restore now protects it.
+
+**Packet 859 `TRIM_DUNGEON_SKIP_REQ` had no handler** — it sat in
+packet-hydration's list and got a schema-shaped default ACK, so the client saw a
+success and nothing ran. Same failure mode as packet 842 (§8.2). Now owned by
+`modules/misc-stages`, guarded by `tools/check-trim-dungeon-skip.js`.
+
+Two traps worth remembering from that work:
+
+- The skip must **not** send `TRIM_INTERVAL_INFO_NOT` (1242). Its first field is
+  `trimIntervalId` and `buildTrimIntervalInfoNotPayload` hardcodes it to 0, which
+  reads as "no trim week is running": the client answered a skip with
+  "주간이 종료되었습니다" and bounced to the world map. `TRIM_END_REQ` sends the
+  same packet harmlessly only because the client is already leaving.
+- The rejection ACK must carry a **real zeroed** `NKMTrimClearData`, never null —
+  the same lesson as `cTacticalCommandData` in §8.3.
+
+### 12.4 Dive
+
+- **Dive squads live in a separate deck set.** `resolveDeckIndexForGameLoad`
+  routes to `DECK_TYPE_DIVE` only when the request carries a `diveStageID`.
+  Without it the lookup falls through to the daily/normal decks — a different set
+  of teams. This produced reinforcements from the wrong roster, and could hand
+  back a unit already fielded, which then could not deploy.
+- **The free reinforcement slot is `m_listAssistUnitData`.**
+  `NKCGameHud.SetAssistDeck` renders it as HUD deck slot 5, and
+  `NKMGameServerHost.GetNextAutoRespawnIndexAssist` walks the list in order, which
+  is what makes the idle squads' leaders arrive one at a time.
+  `ApplyPlayerDeck` cleared it and never refilled it — the same shape as the
+  volcano towers above.
+- **`DIVE_START_ACK.cityID` is a branch, not decoration.** There are two dive
+  families: `DIVE_SEARCH_1..80` (stages 1010..1800), opened from its own menu and
+  belonging to no city, and `DIVE_EVENT_1..80` (10101..10180), a world-map event
+  owned by a city — only the latter has a matching `WET_DIVE` row in
+  `LUA_WORLDMAP_EVENT_GROUP` (`WET_DIVE = 1`, which is the ordinal the client
+  tests). A plain dive sends `cityID` 0 and expects 0 back; answering with a
+  defaulted city id sent the client into the city branch, where
+  `NKMWorldMapEventTemplet.Find(0)` returned null and was dereferenced with no
+  null check. The handler threw before `ScenChangeFade(21)`, so the dive was
+  created and the token spent without ever being entered — hence the button
+  reading "resume dive" and needing a second press.
+- **Artifacts are battle conditions.** `LUA_DIVE_ARTIFACT.m_RefBattleCondition_ID`
+  is each artifact's effect (112 of 116 rows have one; the other four are resource
+  turn-ins). Nothing passed them to the game load, so collected artifacts did
+  nothing. Note `m_Category` is display-only in the client — `NKCUtilString` uses
+  it for description and sort order, nothing gates on it — and the id space is
+  sparse (116 rows spanning 1..166), so a high id is not evidence of a bug.
+
+### 12.5 Equip presets
+
+Presets never travel in `JOIN_LOBBY_ACK` — `NKMInventoryData` has five fields and
+none is a preset list. The client fetches them with `EQUIP_PRESET_LIST_REQ`
+(1038) and the server answers 1039 from `inventory.equipPresets`, which the
+official-profile importer never fills: it handles *office* presets, not *equip*
+presets. The account's real presets were in the capture all along.
+
+```bash
+node tools/recover-equip-presets.js            # dry run
+node tools/recover-equip-presets.js --apply    # writes, backing up first
+```
+
+Recovered 100 presets (52 named). Re-encoding them through packet-codec's own
+`buildEquipPresetData` reproduces the captured payload byte for byte.
+
+### 12.6 The recurring shape of these bugs
+
+Nearly every defect in this section is the same one: **the machinery exists and
+the data table exists, but nothing connects them.** Before writing new logic,
+check whether the columns are already there and simply unread —
+`TrimDungeonBC`, `TrimLevelBC`, `m_listDungeonUnitRespawnA`,
+`m_RefBattleCondition_ID`, `m_listAssistUnitData` were all in that state. Two
+tables are still unread today: `LUA_TRIM_POINT` (60 rows of per-level scoring,
+which is why trim scores are always 0 — there is a literal
+`// TODO: Calculate score based on battle performance`) and
+`LUA_TRIM_GROUP.TrimGroupCombatPenalty`.
+
+Dumping IL with Mono.Cecil (§10) answered every one of these faster than reading
+the JS did. The client is the specification.
+
+### 12.7 Still open
+
+- Dive map lines render only for nodes the player clicks. `GetMovableSlotRange`
+  allows `SlotIndex ± 1`, so *some* missing edges are correct by design; whether
+  adjacent lanes are also missing is unconfirmed.
+- Trim score is always 0 (`LUA_TRIM_POINT` unread).
+- `buildTrimIntervalInfoNotPayload` reports `trimIntervalId = 0`.
+- Gacha ceiling — the user intends to redesign it rather than restore it.
