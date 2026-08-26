@@ -4485,12 +4485,24 @@ internal static class ManagedCombatBridge
                     null));
             }
 
+            // NKMDungeonManager.MakeGameTeamData runs before this method and fills
+            // m_listEvevtUnitData from the dungeon templet's
+            // m_listDungeonUnitRespawnA/B (confirmed from its IL: it reads
+            // m_listDungeonUnitRespawnA and writes m_listUnitData /
+            // m_listEvevtUnitData). Those are the dungeon's own units, not the
+            // player's -- on NKM_BATTLE_TRIM_VOLCANO_1_3 they are the six
+            // friendly NKM_MOB_NORMAL_CHALLENGE_TRIM_TOWER_MISSILE that spawn on
+            // team A. Clearing the list here deleted them and nothing refilled
+            // it, so the dungeon's support units never existed.
+            var dungeonEventUnits = SnapshotCollection(GetField(teamA, "m_listEvevtUnitData"));
+
             ClearCollectionField(teamA, "m_listUnitData");
             ClearCollectionField(teamA, "m_listAssistUnitData");
             ClearCollectionField(teamA, "m_listEvevtUnitData");
             ClearCollectionField(teamA, "m_listOperatorUnitData");
             ClearCollectionField(teamA, "m_listDynamicRespawnUnitData");
             ClearCollectionField(teamA, "m_ItemEquipData");
+            RestoreCollection(GetField(teamA, "m_listEvevtUnitData"), dungeonEventUnits);
             PopulatePlayerDeckEquipItems(teamA, playerDeck);
             var validEquipItemUids = GetPlayerDeckEquipUidSet(playerDeck);
 
@@ -5462,6 +5474,22 @@ internal static class ManagedCombatBridge
         {
             var collection = GetField(target, fieldName);
             collection?.GetType().GetMethod("Clear", BindingFlags.Public | BindingFlags.Instance)?.Invoke(collection, null);
+        }
+
+        private static List<object> SnapshotCollection(object? collection)
+        {
+            var items = new List<object>();
+            if (collection is IEnumerable enumerable)
+            {
+                foreach (var item in enumerable) if (item != null) items.Add(item);
+            }
+            return items;
+        }
+
+        private static void RestoreCollection(object? collection, List<object> items)
+        {
+            if (collection == null || items.Count == 0) return;
+            foreach (var item in items) AddCollectionItem(collection, item);
         }
 
         private static void AddCollectionItem(object? collection, object item)
