@@ -1552,6 +1552,8 @@ function createPacketContext() {
     decodeGameUnitSkillReq,
     decodeGameShipSkillReq,
     decodeGameTacticalCommandReq,
+    decodeGameOptionChangeReq,
+    saveUserGameOptions,
     buildGameLoadAck,
     getCapturedServerPayloadTemplate,
     buildRespawnAck,
@@ -10003,23 +10005,90 @@ function buildAsyncUnitEquipData() {
   return Buffer.concat([writeNullableObject(buildAsyncUnitData()), writeObjectList([])]);
 }
 
+// Defaults match what this builder used to hardcode, so an account that has
+// never touched the options screen serializes exactly as before.
+const DEFAULT_USER_OPTIONS = Object.freeze({
+  actionCameraType: 1, // ActionCameraType.All
+  trackCamera: true,
+  viewSkillCutIn: true,
+  playCutscene: false,
+  autoSyncFriendDeck: true,
+  defaultPvpAutoRespawn: 0,
+});
+
+function getSavedUserOptions(user) {
+  const saved = user && user.options && typeof user.options === "object" ? user.options : {};
+  return {
+    actionCameraType: clamp(
+      Number(saved.actionCameraType ?? DEFAULT_USER_OPTIONS.actionCameraType) || 0,
+      0,
+      2 // ActionCameraType: None / All / MyTeam
+    ),
+    trackCamera: saved.trackCamera != null ? Boolean(saved.trackCamera) : DEFAULT_USER_OPTIONS.trackCamera,
+    viewSkillCutIn: saved.viewSkillCutIn != null ? Boolean(saved.viewSkillCutIn) : DEFAULT_USER_OPTIONS.viewSkillCutIn,
+    playCutscene: saved.playCutscene != null ? Boolean(saved.playCutscene) : DEFAULT_USER_OPTIONS.playCutscene,
+    autoSyncFriendDeck:
+      saved.autoSyncFriendDeck != null ? Boolean(saved.autoSyncFriendDeck) : DEFAULT_USER_OPTIONS.autoSyncFriendDeck,
+    defaultPvpAutoRespawn: Math.max(0, Number(saved.defaultPvpAutoRespawn ?? DEFAULT_USER_OPTIONS.defaultPvpAutoRespawn) || 0),
+  };
+}
+
+function saveUserGameOptions(user, partialOptions) {
+  if (!user || typeof user !== "object" || !partialOptions) return false;
+  const previous = user.options && typeof user.options === "object" ? user.options : {};
+  user.options = { ...previous, ...partialOptions, updatedAt: new Date().toISOString() };
+  return true;
+}
+
 function buildMinimalUserOption(user) {
   const controls = getSavedCombatControls(user);
+  // m_UserOption is in the host's LocalJoinLobbyUserDataFields, so what this
+  // writes overrides the captured official snapshot. Hardcoding it here is why
+  // option-screen changes did not survive a relaunch.
+  const options = getSavedUserOptions(user);
   return Buffer.concat([
     writeBool(controls.autoRespawnEnabled), // m_bAutoRespawn
-    writeSignedVarInt(1), // ActionCameraType.All
-    writeBool(true), // m_bTrackCamera
-    writeBool(true), // m_bViewSkillCutIn
+    writeSignedVarInt(options.actionCameraType), // m_ActionCameraType
+    writeBool(options.trackCamera), // m_bTrackCamera
+    writeBool(options.viewSkillCutIn), // m_bViewSkillCutIn
     writeBool(false), // m_bAutoWarfare
     writeBool(true), // m_bAutoWarfareRepair
-    writeBool(false), // m_bPlayCutscene
+    writeBool(options.playCutscene), // m_bPlayCutscene
     writeBool(false), // m_bAutoDive
     writeSignedVarInt(controls.gameSpeedType), // speed
     writeSignedVarInt(controls.autoSkillType), // auto skill off (NKM_GAME_AUTO_SKILL_TYPE.NGST_OFF_HYPER)
-    writeBool(true), // auto sync friend deck
-    writeSignedVarInt(0), // default pvp auto respawn
+    writeBool(options.autoSyncFriendDeck), // auto sync friend deck
+    writeSignedVarInt(options.defaultPvpAutoRespawn), // default pvp auto respawn
     writeSignedVarInt(0), // private pvp invitation
   ]);
+}
+
+function decodeGameOptionChangeReq(payload) {
+  try {
+    const decrypted = decryptCopy(payload);
+    let offset = 0;
+    const actionCameraType = readSignedVarInt(decrypted, offset);
+    offset = actionCameraType.offset;
+    const trackCamera = decrypted.readUInt8(offset) !== 0;
+    offset += 1;
+    const viewSkillCutIn = decrypted.readUInt8(offset) !== 0;
+    offset += 1;
+    const autoSyncFriendDeck = decrypted.readUInt8(offset) !== 0;
+    offset += 1;
+    const defaultPvpAutoRespawn = readSignedVarInt(decrypted, offset);
+    offset = defaultPvpAutoRespawn.offset;
+    return {
+      actionCameraType: actionCameraType.value,
+      trackCamera,
+      viewSkillCutIn,
+      autoSyncFriendDeck,
+      defaultPvpAutoRespawn: defaultPvpAutoRespawn.value,
+      decodedBytes: offset,
+    };
+  } catch (err) {
+    console.log(`[GAME_OPTION_CHANGE_REQ] decode failed: ${err.message}`);
+    return null;
+  }
 }
 
 function buildMinimalShopData(user) {
