@@ -1689,6 +1689,7 @@ function createPacketContext() {
     buildPhaseStartAckPayload,
     buildTrimStartAckPayload,
     buildTrimEndAckPayload,
+    buildTrimDungeonSkipAckPayload,
     buildTrimIntervalInfoNotPayload,
     buildFierceDataAckPayload,
     buildFiercePenaltyAckPayload,
@@ -8586,6 +8587,83 @@ function buildTrimResultState(user, dynamicGame, dungeonId, stageId, win) {
   };
 }
 
+// TRIM_DUNGEON_SKIP_REQ (859). This had no handler at all: 859 sat in
+// modules/packet-hydration's hydrated list and was answered with a
+// schema-shaped default ACK, so the client saw a success and the skip never
+// ran — the same failure mode as packet 842 in SETUP-MACOS.md section 8.2.
+//
+// Skipping replays a dimension the account has already cleared at this level,
+// so it charges the entry cost per run and grants the completion reward per
+// run, without touching state.trim.current (no run is in progress).
+function buildTrimDungeonSkipAckPayload(req = {}, user = null) {
+  const trimId = positiveInt(req.trimId || req.TrimID);
+  const trimLevel = Math.max(1, positiveInt(req.trimLevel || req.TrimLevel) || 1);
+  const skipCount = Math.max(1, Math.min(TRIM_SKIP_MAX_RUNS, positiveInt(req.skipCount) || 1));
+
+  const state = ensureMiscStageState(user);
+  const history = state && state.trim && typeof state.trim.history === "object" ? state.trim.history : null;
+  const historyKey = `${trimId}:${trimLevel}`;
+  const previous = history && history[historyKey] && typeof history[historyKey] === "object" ? history[historyKey] : null;
+
+  // The client only offers skip once the level is cleared; refuse otherwise
+  // rather than minting rewards for a dimension that was never beaten.
+  if (!trimId || !previous || previous.isWin !== true) {
+    console.log(`[trim-skip] rejected trimId=${trimId} level=${trimLevel} cleared=${previous ? previous.isWin === true : false}`);
+    // Send a real, zeroed NKMTrimClearData rather than a null one. Packet 842
+    // taught this the hard way (SETUP-MACOS.md section 8.3): the client
+    // dereferences the payload object on its error path too, so a null faults it
+    // instead of showing the failure.
+    return buildTrimDungeonSkipAckPayloadData(
+      1,
+      { trimId, trimLevel, isWin: false, score: 0, reward: createEmptyReward() },
+      [],
+      [],
+      []
+    );
+  }
+
+  const stageRows = loadMiscStageCatalog().trimDungeonsByTrimId.get(trimId) || [];
+  const entryDungeonId = positiveInt((stageRows[0] || {}).DungeonID);
+  const costItems = entryDungeonId
+    ? spendStageReqItemCost(user, entryDungeonId, { dungeonID: entryDungeonId, multiplier: skipCount })
+    : [];
+
+  const rewards = [];
+  for (let run = 0; run < skipCount; run += 1) {
+    rewards.push(grantTrimCompletionReward(user, trimId, trimLevel, false));
+  }
+
+  const clearData = {
+    trimId,
+    trimLevel,
+    isWin: true,
+    score: Math.max(0, Number(previous.bestScore) || 0),
+    reward: rewards.length ? rewards[rewards.length - 1] : createEmptyReward(),
+  };
+  history[historyKey] = {
+    ...previous,
+    skipCount: Math.max(0, Number(previous.skipCount) || 0) + skipCount,
+    lastSkippedAt: new Date().toISOString(),
+  };
+  if (USE_LOCAL_USER_DB) saveUserDb();
+
+  console.log(
+    `[trim-skip] trimId=${trimId} level=${trimLevel} runs=${skipCount} rewards=${rewards.length} costItems=${costItems.length}`
+  );
+  return buildTrimDungeonSkipAckPayloadData(0, clearData, rewards, costItems, []);
+}
+
+function buildTrimDungeonSkipAckPayloadData(errorCode, clearData, rewards, costItems, updatedUnits) {
+  return Buffer.concat([
+    writeSignedVarInt(errorCode),
+    // Never null — see the rejection path above.
+    writeNullableObject(buildTrimClearData(clearData || { trimId: 0, trimLevel: 1, isWin: false, score: 0, reward: createEmptyReward() })),
+    writeObjectList((rewards || []).map((reward) => writeNullableObject(buildSerializedRewardData(reward)))),
+    writeObjectList((costItems || []).map((item) => writeNullableObject(buildItemMiscData(item)))),
+    writeObjectList(updatedUnits || []),
+  ]);
+}
+
 function buildTrimEndAckPayload(req = {}, user = null) {
   const requestedTrimId = positiveInt(req.trimId || req.TrimID);
   const state = ensureMiscStageState(user);
@@ -10545,6 +10623,10 @@ function buildBackgroundInfoData(user) {
 function buildTrimIntervalData() {
   return Buffer.concat([writeSignedVarInt(0), writeSignedVarInt(0), writeSignedVarInt(0)]);
 }
+
+// The client's skip dialog tops out well below this; the cap only stops a
+// malformed skipCount from minting unbounded rewards in one request.
+const TRIM_SKIP_MAX_RUNS = 100;
 
 function buildTrimClearDataList(user = null) {
   const history = user && user.miscStages && user.miscStages.trim && user.miscStages.trim.history;

@@ -5,7 +5,10 @@ module.exports = [
   createMissionTrackingHydratedAckHandler(1249, "DIVE_CLEAR"),
   createMissionTrackingHydratedAckHandler(2012, "WORLDMAP_MISSION_CLEAR"),
   ...createHydratedAckHandlers([
-    844, 846, 848, 850, 852, 857, 859,
+    // 859 TRIM_DUNGEON_SKIP_REQ is owned by modules/misc-stages now. Left in
+    // this list it won a basename tie against the real handler and answered
+    // with a default ACK, so dimension skips reported success and did nothing.
+    844, 846, 848, 850, 852, 857,
     861, 864, 866, 868, 870, 872, 874, 876,
     878, 880, 882, 887, 889, 1206,
     1208, 1210, 1212, 1215,

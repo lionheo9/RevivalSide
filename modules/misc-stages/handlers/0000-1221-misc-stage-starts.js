@@ -10,6 +10,7 @@ const SHADOW_PALACE_START_ACK = 1222;
 const PHASE_START_ACK = 1228;
 const TRIM_START_ACK = 1235;
 const TRIM_END_ACK = 1241;
+const TRIM_DUNGEON_SKIP_ACK = 860;
 const FIERCE_DATA_ACK = 845;
 const FIERCE_PROFILE_ACK = 847;
 const FIERCE_RANK_REWARD_ACK = 849;
@@ -159,6 +160,20 @@ module.exports = [
     },
   },
   {
+    packetId: 859,
+    name: "TRIM_DUNGEON_SKIP_REQ",
+    handle(ctx, socket, packet) {
+      const req = decodeTrimDungeonSkipReq(ctx, packet.payload);
+      const payload = ctx.buildTrimDungeonSkipAckPayload(req, socket.session && socket.session.user);
+      console.log(
+        `[TRIM_DUNGEON_SKIP_ACK] trimId=${req.trimId} trimLevel=${req.trimLevel} skipCount=${req.skipCount} payloadSize=${payload.length}`
+      );
+      ctx.sendGameResponse(socket, packet, TRIM_DUNGEON_SKIP_ACK, payload, "trim-dungeon-skip");
+      ctx.sendServerGamePacket(socket, 1242, ctx.buildTrimIntervalInfoNotPayload(socket.session && socket.session.user), "trim-interval-info");
+      return true;
+    },
+  },
+  {
     packetId: 1255,
     name: "EXPLORE_INFO_REQ",
     handle(ctx, socket, packet) {
@@ -223,6 +238,22 @@ function decodePhaseStartReq(ctx, payload) {
     return { stageId: stageId.value, supportingUserUid };
   } catch (_) {
     return { stageId: 0, supportingUserUid: 0n };
+  }
+}
+
+// TRIM_DUNGEON_SKIP_REQ: trimId, trimLevel, skipCount, eventDeckList.
+// The deck list is ignored — a skip does not run a battle, so the decks the
+// client would have fielded do not matter.
+function decodeTrimDungeonSkipReq(ctx, payload) {
+  try {
+    const decrypted = ctx.decryptCopy(payload);
+    const trimId = readSignedVarInt(decrypted, 0);
+    const trimLevel = readSignedVarInt(decrypted, trimId.offset);
+    const skipCount = trimLevel.offset < decrypted.length ? readSignedVarInt(decrypted, trimLevel.offset) : { value: 1 };
+    return { trimId: trimId.value, trimLevel: trimLevel.value, skipCount: skipCount.value };
+  } catch (err) {
+    console.log(`[decodeTrimDungeonSkipReq] failed: ${err.message}`);
+    return { trimId: 0, trimLevel: 1, skipCount: 1 };
   }
 }
 
