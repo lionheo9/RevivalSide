@@ -1047,6 +1047,23 @@ async function freezeClient() {
   return { frozenRoot: targetRoot, managedDir: managed, fileCount: copied, byteCount: bytes, quarantined };
 }
 
+// macOS: the frozen client is still a Windows binary, so it has to go through
+// CrossOver. Override with REVIVALSIDE_CX_BOTTLE / REVIVALSIDE_CXSTART if needed.
+function spawnFrozenClient(executable, frozenRoot, environment) {
+  if (process.platform === 'win32') {
+    const child = childProcess.spawn(executable, [], { cwd: frozenRoot, env: environment, detached: true, windowsHide: false, stdio: 'ignore' });
+    child.unref();
+    return child;
+  }
+  if (process.platform !== 'darwin') throw new Error(`Launching the frozen client is not supported on ${process.platform}.`);
+  const cxstart = process.env.REVIVALSIDE_CXSTART || '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/cxstart';
+  if (!fs.existsSync(cxstart)) throw new Error(`CrossOver cxstart was not found: ${cxstart}`);
+  const bottle = process.env.REVIVALSIDE_CX_BOTTLE || 'Steam';
+  const child = childProcess.spawn(cxstart, ['--bottle', bottle, '--workdir', frozenRoot, executable], { cwd: frozenRoot, env: environment, detached: true, stdio: 'ignore' });
+  child.unref();
+  return child;
+}
+
 async function launchClient({ clientPatchVerified = false } = {}) {
   const settings = loadSettings();
   selectInstalledClient(settings, true);
@@ -1068,8 +1085,7 @@ async function launchClient({ clientPatchVerified = false } = {}) {
   } else {
     for (const key of ['CS_MOD_TABLES_DIR', 'CS_MOD_STRINGS_DIR', 'CS_MOD_ASSET_BUNDLES_DIR']) delete environment[key];
   }
-  const child = childProcess.spawn(executable, [], { cwd: frozenRoot, env: environment, detached: true, windowsHide: false, stdio: 'ignore' });
-  child.unref();
+  const child = spawnFrozenClient(executable, frozenRoot, environment);
   log(`Launched Steam-isolated frozen CounterSide (${quarantined} files newly quarantined).`);
   return { executable, pid: child.pid };
 }
@@ -1179,6 +1195,56 @@ function createListenerReadinessGate(settings, timeoutMs = LISTENER_READINESS_TI
   };
 }
 
+// cxstart returns immediately -- the client actually runs under wineserver with a
+// different pid -- so the spawned child's lifetime says nothing about the game.
+// Poll for the frozen CounterSide.exe instead. UnityCrashHandler64.exe lives in the
+// same directory but its command line ends in UnityCrashHandler64.exe, so a
+// "CounterSide.exe" match does not pick it up.
+function isFrozenClientRunning() {
+  const result = childProcess.spawnSync('pgrep', ['-f', 'CounterSide\\.exe'], { encoding: 'utf8' });
+  return String(result.stdout || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .some((pid) => Number(pid) !== process.pid);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+}
+
+// Shut the whole stack down when the player quits the game. Set
+// CS_EXIT_WITH_CLIENT=0 to keep the listener warm across relaunches instead
+// (a warm listener skips the ~6s startup warmup).
+async function exitWhenClientExits(child) {
+  if (process.platform === 'win32') return;
+  if (process.env.CS_EXIT_WITH_CLIENT === '0') return;
+  const appearTimeoutMs = Math.max(10000, Number(process.env.CS_EXIT_WITH_CLIENT_STARTUP_MS || 180000) || 180000);
+  const pollMs = Math.max(500, Number(process.env.CS_EXIT_WITH_CLIENT_POLL_MS || 3000) || 3000);
+  const startedAt = Date.now();
+  let seen = false;
+  for (;;) {
+    await sleepMs(pollMs);
+    if (child && child.exitCode != null) return;
+    if (isFrozenClientRunning()) {
+      if (!seen) log('Watching the frozen client; the listener will stop when you quit the game.');
+      seen = true;
+      continue;
+    }
+    if (!seen) {
+      if (Date.now() - startedAt <= appearTimeoutMs) continue;
+      log('Frozen client never appeared; leaving the listener running.');
+      return;
+    }
+    log('Frozen client exited; stopping the listener.');
+    stopChildProcess(child);
+    return;
+  }
+}
+
 async function waitForChildren(children) {
   const stop = () => {
     for (const child of children) stopChildProcess(child);
@@ -1247,6 +1313,7 @@ async function startListenerService() {
   emitService('listener', 'starting', 'Launching frozen client');
   await launchClient({ clientPatchVerified: true });
   emitService('listener', 'running', `Offline client launched | TCP ${settings.GamePort} / HTTP ${settings.HttpPort}`);
+  exitWhenClientExits(child).catch((error) => log(`Client watch failed: ${error.message}`));
   await waitForChildren([child]);
 }
 

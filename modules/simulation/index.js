@@ -34,16 +34,25 @@ function createSimulationHandlers() {
       name: "DUNGEON_SKIP_REQ",
       handle(ctx, socket, packet) {
         const user = getSocketUser(ctx, socket);
+        const t0 = Date.now();
         const req = decodeDungeonSkipReq(ctx, packet.payload);
+        const t1 = Date.now();
         const payload =
           ctx && typeof ctx.buildDungeonSkipAckPayload === "function"
             ? ctx.buildDungeonSkipAckPayload(socket, req)
             : buildDungeonSkipFallbackAckPayload(req);
-        console.log(`[simulation:DUNGEON_SKIP_REQ] ACK packetId=${DUNGEON_SKIP_ACK} dungeonID=${req.dungeonId} skip=${req.skip}`);
+        const t2 = Date.now();
         send(ctx, socket, packet, DUNGEON_SKIP_ACK, payload, "dungeon-skip");
+        const t3 = Date.now();
         if (ctx && typeof ctx.sendStageClearMissionUpdate === "function") {
           ctx.sendStageClearMissionUpdate(socket, user, { label: "simulation-skip-mission-update" });
         }
+        const t4 = Date.now();
+        // Phase timings: where a slow skip actually goes.
+        console.log(
+          `[simulation:DUNGEON_SKIP_REQ] ACK packetId=${DUNGEON_SKIP_ACK} dungeonID=${req.dungeonId} skip=${req.skip} ` +
+            `total=${t4 - t0}ms decode=${t1 - t0} build=${t2 - t1} send=${t3 - t2} missionUpdate=${t4 - t3}`
+        );
         return true;
       },
     },

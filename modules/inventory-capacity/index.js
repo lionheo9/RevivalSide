@@ -22,11 +22,22 @@ const ERROR_CODES = Object.freeze({
   TROPHY_FULL: 22500,
 });
 
+// Stock caps are the official per-type limits. CS_INVENTORY_MAX_ALL raises every
+// type; CS_INVENTORY_MAX_<TYPE> (EQUIP/UNIT/SHIP/OPERATOR/TROPHY) overrides one.
+// Capacity is clamped to these, so a stored value above the cap is pulled back down.
+function capacityMax(key, stockMax) {
+  const specific = Number(process.env[`CS_INVENTORY_MAX_${key.toUpperCase()}`] || 0);
+  if (specific > 0) return Math.trunc(specific);
+  const all = Number(process.env.CS_INVENTORY_MAX_ALL || 0);
+  if (all > 0) return Math.trunc(all);
+  return stockMax;
+}
+
 const INVENTORY_DEFINITIONS = Object.freeze({
   [INVENTORY_TYPES.EQUIP]: Object.freeze({
     key: "equip",
     min: 300,
-    max: 2200,
+    max: capacityMax("equip", 2200),
     step: 5,
     cost: 50,
     fullErrorCode: ERROR_CODES.EQUIP_ITEM_FULL,
@@ -35,7 +46,7 @@ const INVENTORY_DEFINITIONS = Object.freeze({
   [INVENTORY_TYPES.UNIT]: Object.freeze({
     key: "unit",
     min: 200,
-    max: 1100,
+    max: capacityMax("unit", 1100),
     step: 5,
     cost: 100,
     fullErrorCode: ERROR_CODES.ARMY_FULL,
@@ -44,7 +55,7 @@ const INVENTORY_DEFINITIONS = Object.freeze({
   [INVENTORY_TYPES.SHIP]: Object.freeze({
     key: "ship",
     min: 10,
-    max: 60,
+    max: capacityMax("ship", 60),
     step: 1,
     cost: 100,
     fullErrorCode: ERROR_CODES.SHIP_FULL,
@@ -53,7 +64,7 @@ const INVENTORY_DEFINITIONS = Object.freeze({
   [INVENTORY_TYPES.OPERATOR]: Object.freeze({
     key: "operator",
     min: 300,
-    max: 500,
+    max: capacityMax("operator", 500),
     step: 5,
     cost: 100,
     fullErrorCode: ERROR_CODES.OPERATOR_FULL,
@@ -62,7 +73,7 @@ const INVENTORY_DEFINITIONS = Object.freeze({
   [INVENTORY_TYPES.TROPHY]: Object.freeze({
     key: "trophy",
     min: 2000,
-    max: 2000,
+    max: capacityMax("trophy", 2000),
     step: 10,
     cost: 50,
     fullErrorCode: ERROR_CODES.TROPHY_FULL,

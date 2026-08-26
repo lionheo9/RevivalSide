@@ -770,6 +770,11 @@ function createCombatHandler(options = {}) {
         error ? `: ${summarizeHostError(error)}` : ""
       }`
     );
+    // summarizeHostError() keeps one line, which hides ReflectionTypeLoadException
+    // LoaderExceptions. Set CS_COMBAT_HOST_VERBOSE=1 to see the whole thing.
+    if (error && process.env.CS_COMBAT_HOST_VERBOSE === "1") {
+      console.log(`[combat-host] full error:\n${String(error)}`);
+    }
   }
 
   function shouldUseJsBattleFallback() {

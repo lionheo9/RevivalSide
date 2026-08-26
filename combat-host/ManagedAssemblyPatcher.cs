@@ -1,3 +1,4 @@
+using System.Runtime.Loader;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 
@@ -35,6 +36,95 @@ internal static class ManagedAssemblyPatcher
             File.SetLastWriteTimeUtc(outputAssembly, File.GetLastWriteTimeUtc(sourceAssembly));
         }
         return outputAssembly;
+    }
+
+    private static readonly Dictionary<string, bool> LoadableCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly AssemblyLoadContext ProbeContext = new("revivalside-loadprobe", isCollectible: false);
+
+    // CoreCLR caches a *failed* bind per assembly identity: once "BehaviorDesigner.Runtime"
+    // has been attempted and rejected in a context, no replacement can ever load under that
+    // name there. So probe in a throwaway collectible context, and let the caller commit the
+    // default context to a file that will actually load.
+    public static bool IsLoadableByRuntime(string assemblyPath)
+    {
+        lock (LoadableCache)
+        {
+            if (LoadableCache.TryGetValue(assemblyPath, out var cached)) return cached;
+        }
+        // Deliberately non-collectible and never unloaded: tearing down a collectible
+        // context that has loaded these assemblies crashes the finalizer thread inside
+        // LoaderAllocator::Destroy (SIGSEGV). Leaking a probe context is the cheap, safe
+        // trade -- results are cached below, so each file is probed at most once.
+        var loadable = false;
+        try
+        {
+            ProbeContext.LoadFromAssemblyPath(assemblyPath);
+            loadable = true;
+        }
+        catch
+        {
+            loadable = false;
+        }
+        lock (LoadableCache)
+        {
+            LoadableCache[assemblyPath] = loadable;
+        }
+        return loadable;
+    }
+
+    // Some Unity-shipped assemblies (BehaviorDesigner.Runtime in particular) carry IL
+    // that Mono accepts but CoreCLR rejects outright, failing the load with
+    // 0x8007000C "The access code is invalid." That breaks Cs.Protocol.PacketController
+    // .Initialize(), which calls Module.GetTypes() over Assembly-CSharp and therefore
+    // needs every referenced assembly to resolve.
+    //
+    // The host only ever needs these types to *resolve*, never to run: it reflects over
+    // packet types, it does not execute behavior trees. So build a shim that keeps every
+    // type and member signature and replaces each method body with "ldnull; throw".
+    // The game's own copy is never touched -- Wine/Mono still loads the real one.
+    public static string? GetShapeOnlyShimPath(string sourceAssembly)
+    {
+        try
+        {
+            var name = Path.GetFileName(sourceAssembly);
+            var shimDir = Path.Combine(AppContext.BaseDirectory, "shim-managed", BuildPatchKey(sourceAssembly));
+            Directory.CreateDirectory(shimDir);
+            var shim = Path.Combine(shimDir, name);
+            if (IsUsableAssembly(shim)) return shim;
+
+            var resolver = new DefaultAssemblyResolver();
+            resolver.AddSearchDirectory(Path.GetDirectoryName(sourceAssembly)!);
+            resolver.AddSearchDirectory(AppContext.BaseDirectory);
+
+            var temp = shim + ".tmp";
+            if (File.Exists(temp)) File.Delete(temp);
+            using (var module = ModuleDefinition.ReadModule(sourceAssembly, new ReaderParameters { AssemblyResolver = resolver }))
+            {
+                foreach (var type in module.GetTypes())
+                {
+                    foreach (var method in type.Methods)
+                    {
+                        if (!method.HasBody) continue;
+                        var body = method.Body;
+                        body.ExceptionHandlers.Clear();
+                        body.Variables.Clear();
+                        body.InitLocals = false;
+                        var il = body.GetILProcessor();
+                        body.Instructions.Clear();
+                        il.Append(il.Create(OpCodes.Ldnull));
+                        il.Append(il.Create(OpCodes.Throw));
+                    }
+                }
+                module.Write(temp);
+            }
+            if (File.Exists(shim)) File.Delete(shim);
+            File.Move(temp, shim);
+            return IsUsableAssembly(shim) ? shim : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool IsUsableAssembly(string assemblyPath)

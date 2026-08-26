@@ -343,7 +343,13 @@ internal static class ManagedCombatBridge
 
     public static bool TryWarmup(HostOptions options, out string? error)
     {
+        return TryWarmup(options, out _, out error);
+    }
+
+    public static bool TryWarmup(HostOptions options, out string? summary, out string? error)
+    {
         error = null;
+        summary = null;
         if (string.IsNullOrWhiteSpace(options.ManagedDir))
         {
             return false;
@@ -749,8 +755,31 @@ internal static class ManagedCombatBridge
 
         try
         {
-            var official = runtime.DeserializePacket(JoinLobbyAck, Convert.FromBase64String(data.OfficialPayloadBase64 ?? ""));
-            var local = runtime.DeserializePacket(JoinLobbyAck, Convert.FromBase64String(data.LocalPayloadBase64 ?? ""));
+            // Deserialize each side separately so a failure names which payload was bad.
+            // A malformed varint surfaces at whatever field the desynced reader lands on,
+            // which is not where the corruption is, so knowing the side matters.
+            var officialBytes = Convert.FromBase64String(data.OfficialPayloadBase64 ?? "");
+            var localBytes = Convert.FromBase64String(data.LocalPayloadBase64 ?? "");
+            object official;
+            object local;
+            try
+            {
+                official = runtime.DeserializePacket(JoinLobbyAck, officialBytes);
+            }
+            catch (Exception ex)
+            {
+                error = $"OFFICIAL payload failed to deserialize ({officialBytes.Length} bytes): {ex}";
+                return false;
+            }
+            try
+            {
+                local = runtime.DeserializePacket(JoinLobbyAck, localBytes);
+            }
+            catch (Exception ex)
+            {
+                error = $"LOCAL payload failed to deserialize ({localBytes.Length} bytes): {ex}";
+                return false;
+            }
 
             foreach (var fieldName in LocalJoinLobbyFields)
             {
@@ -3398,7 +3427,11 @@ internal static class ManagedCombatBridge
             assembly = Assembly.LoadFrom(ManagedAssemblyPatcher.GetAssemblyPath(managedDir, gameplayTablesDir));
             nativeSearchDirs = BuildNativeSearchDirs(managedDir);
             PrimeNativeSearchPath(nativeSearchDirs);
-            NativeLibrary.SetDllImportResolver(assembly, ResolveNativeLibrary);
+            // A failed construction leaves this registration behind, so a retry would
+            // otherwise throw "A resolver is already set for the assembly." and mask
+            // whatever actually went wrong the first time.
+            try { NativeLibrary.SetDllImportResolver(assembly, ResolveNativeLibrary); }
+            catch (InvalidOperationException) { /* already registered for this Assembly in this process */ }
             serializableType = GetType("Cs.Protocol.ISerializable");
 
             var packetControllerType = GetType("Cs.Protocol.PacketController");
@@ -3460,9 +3493,24 @@ internal static class ManagedCombatBridge
             }
             catch (Exception ex)
             {
-                error = ex.ToString();
+                error = DescribeLoadFailure(ex);
                 return null;
             }
+        }
+
+        private static string DescribeLoadFailure(Exception ex)
+        {
+            var typeLoad = ex as ReflectionTypeLoadException ?? ex.InnerException as ReflectionTypeLoadException;
+            if (typeLoad?.LoaderExceptions == null) return ex.ToString();
+            var details = typeLoad.LoaderExceptions
+                .Where(inner => inner != null)
+                .Select(inner => inner!.Message)
+                .Distinct(StringComparer.Ordinal)
+                .Take(25)
+                .ToArray();
+            if (details.Length == 0) return ex.ToString();
+            return ex + Environment.NewLine + "LoaderExceptions (" + typeLoad.LoaderExceptions.Length + " total):"
+                + Environment.NewLine + string.Join(Environment.NewLine, details.Select(d => "  - " + d));
         }
 
         public object Create(string typeName) => Activator.CreateInstance(GetType(typeName))!;
@@ -6188,7 +6236,16 @@ internal static class ManagedCombatBridge
                 return null;
             }
 
-            return Assembly.LoadFrom(candidate);
+            // Decide before committing the default context to a file: a rejected bind
+            // poisons the identity, so trying the real DLL first would make the shim
+            // unloadable too. See IsLoadableByRuntime.
+            if (ManagedAssemblyPatcher.IsLoadableByRuntime(candidate))
+            {
+                return Assembly.LoadFrom(candidate);
+            }
+
+            var shim = ManagedAssemblyPatcher.GetShapeOnlyShimPath(candidate);
+            return Assembly.LoadFrom(shim ?? candidate);
         }
 
         private IntPtr ResolveNativeLibrary(string libraryName, Assembly sourceAssembly, DllImportSearchPath? searchPath)

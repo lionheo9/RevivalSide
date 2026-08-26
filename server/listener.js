@@ -3977,6 +3977,8 @@ function buildDungeonSkipAckPayload(socket, req = {}) {
   const skipCount = clamp(Number(req.skip || 1) || 1, 1, 99);
   const unitUids = Array.isArray(req.unitUids) ? req.unitUids : [];
   const rewardSets = [];
+  const skipPhaseMs = { loot: 0, exp: 0, dungeonClear: 0, unlock: 0, missionTrack: 0, rewardSet: 0, save: 0 };
+  const skipMissionConditions = new Set();
   const costItems = spendStageReqItemCost(user, stageId, { multiplier: skipCount });
   const battleState = {
     gameTime: 0,
@@ -3997,8 +3999,11 @@ function buildDungeonSkipAckPayload(socket, req = {}) {
       },
       battleState,
     };
+    const pa = Date.now();
     const loot = grantStageClearLoot(user, dungeonId, stageId, { replay: fakeReplay, save: false });
+    const pb = Date.now();
     grantStageClearExp(user, stageId, dungeonId, loot.userExp > 0 ? { exp: loot.userExp } : undefined);
+    const pc = Date.now();
     if (isMainStoryDungeonId(dungeonId) && !isTutorialDungeonId(dungeonId)) {
       recordMainStoryDungeonClearForUser(user, dungeonId, stageId, battleState, {
         save: null,
@@ -4010,12 +4015,45 @@ function buildDungeonSkipAckPayload(socket, req = {}) {
         forceMissionSuccess: true,
       });
     }
+    const pd = Date.now();
     recordGameplayUnlockClearForUser(user, dungeonId, stageId, { save: false });
-    trackStageClearMissionProgress(user, dungeonId, stageId, battleState);
+    const pe = Date.now();
+    trackStageClearMissionProgress(user, dungeonId, stageId, battleState, {
+      deferRefresh: true,
+      collectConditions: skipMissionConditions,
+    });
+    const pf = Date.now();
     rewardSets.push(buildDungeonRewardSet(user, dungeonId, stageId, battleState, loot));
+    const pg = Date.now();
+    skipPhaseMs.loot += pb - pa;
+    skipPhaseMs.exp += pc - pb;
+    skipPhaseMs.dungeonClear += pd - pc;
+    skipPhaseMs.unlock += pe - pd;
+    skipPhaseMs.missionTrack += pf - pe;
+    skipPhaseMs.rewardSet += pg - pf;
   }
 
+  const refreshStart = Date.now();
+  if (skipMissionConditions.size) {
+    refreshMissionProgress(user, {
+      now: dateTimeBinaryNow(),
+      conditions: Array.from(skipMissionConditions),
+      eventDateKey: getServerEventDateKey(),
+    });
+  }
+  skipPhaseMs.missionRefresh = Date.now() - refreshStart;
+  if (socket && socket.session && skipMissionConditions.size) {
+    socket.session.pendingMissionConditions = Array.from(skipMissionConditions);
+  }
+
+  const saveStart = Date.now();
   if (USE_LOCAL_USER_DB) saveUserDb();
+  skipPhaseMs.save = Date.now() - saveStart;
+  console.log(
+    `[dungeon-skip:phases] runs=${skipCount} loot=${skipPhaseMs.loot} exp=${skipPhaseMs.exp} ` +
+      `dungeonClear=${skipPhaseMs.dungeonClear} unlock=${skipPhaseMs.unlock} ` +
+      `missionTrack=${skipPhaseMs.missionTrack} rewardSet=${skipPhaseMs.rewardSet} missionRefresh=${skipPhaseMs.missionRefresh} save=${skipPhaseMs.save}`
+  );
   return Buffer.concat([
     writeSignedVarInt(0),
     stageId ? writeNullableObject(buildStagePlayData(stageId, battleState)) : writeNullObject(),
@@ -6421,7 +6459,7 @@ function buildDungeonClearData(dungeonId, options = {}) {
   ]);
 }
 
-function trackStageClearMissionProgress(user, dungeonId, stageId, battleState = {}) {
+function trackStageClearMissionProgress(user, dungeonId, stageId, battleState = {}, options = {}) {
   if (!user || typeof user !== "object") return false;
   const resolvedDungeonId = Number(dungeonId || 0);
   const resolvedStageId = Number(stageId || stageIdForDungeonId(resolvedDungeonId) || 0);
@@ -6474,6 +6512,16 @@ function trackStageClearMissionProgress(user, dungeonId, stageId, battleState = 
       resourceId: RESOURCE_ITEM_IDS.ETERNIUM,
     });
   }
+  // refreshMissionProgress() rescans the whole mission templet table and prunes
+  // every stored mission, so running it per cleared stage is wasted work when a
+  // caller clears several in a row. Counters accumulate, so one refresh over the
+  // union of changed conditions at the end produces the same state.
+  if (options.deferRefresh) {
+    if (options.collectConditions instanceof Set) {
+      for (const condition of changedConditions) options.collectConditions.add(condition);
+    }
+    return changed;
+  }
   if (changed) refreshMissionProgress(user, { now, conditions: Array.from(changedConditions), eventDateKey: getServerEventDateKey() });
   return changed;
 }
@@ -6504,7 +6552,14 @@ function stageMissionCounterText(dungeonId, stageId) {
 }
 
 function sendStageClearMissionUpdate(socket, user, options = {}) {
+  // Without a condition filter this rebuilds every mission in every lobby tab.
+  // buildDungeonSkipAckPayload records which conditions actually moved.
+  const pending = socket && socket.session ? socket.session.pendingMissionConditions : null;
+  if (socket && socket.session) delete socket.session.pendingMissionConditions;
   sendTrackedMissionUpdate(socket, user, {
+    ...(Array.isArray(pending) && pending.length && !options.conditions && !options.condition
+      ? { conditions: pending }
+      : {}),
     ...options,
     label: options.label || "stage-clear-mission-update",
   });
@@ -9109,6 +9164,11 @@ function buildJoinLobbyAckPayload(user) {
         merged.error
       )}`
     );
+    // summarizeErrorLine() keeps only the first line, which hides the inner
+    // exception. CS_COMBAT_HOST_VERBOSE=1 prints the whole thing.
+    if (merged.error && process.env.CS_COMBAT_HOST_VERBOSE === "1") {
+      console.log(`[JOIN_LOBBY_ACK merge] full error:\n${String(merged.error)}`);
+    }
     if (isManagedHostUnavailableError(merged.error)) {
       console.log(
         `[JOIN_LOBBY_ACK merge] managed host unavailable; using captured official template fallback official=${officialPayload.length} local=${localPayload.length}`
@@ -9131,6 +9191,19 @@ function buildJoinLobbyAckPayload(user) {
         normalized.error
       )}`
     );
+    // The locally built ACK does not round-trip through the client's own
+    // deserializer, so shipping it puts the client in a connect/disconnect loop:
+    // it cannot parse the packet and gives up. The captured official ACK is known
+    // to parse (the real client read it), so prefer it over a packet we know is
+    // broken. Local overlay is lost, but the session is playable.
+    if (isLocalJoinLobbyAckUnusableError(merged.error) || isLocalJoinLobbyAckUnusableError(normalized.error)) {
+      console.log(
+        `[JOIN_LOBBY_ACK merge] local ACK is not parseable by the client; using captured official ACK instead ` +
+          `official=${officialPayload.length} local=${localPayload.length}`
+      );
+      rememberJoinLobbyAckPayload(cacheKey, officialPayload);
+      return officialPayload;
+    }
     return localPayload;
   }
 
@@ -9187,6 +9260,13 @@ function summarizeErrorLine(error) {
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)[0] || "unknown error";
+}
+
+// The combat host labels which side of the merge failed to deserialize. A local
+// payload that the client's own reader rejects is unusable as an ACK.
+function isLocalJoinLobbyAckUnusableError(error) {
+  const text = String(error || "");
+  return text.includes("LOCAL payload failed to deserialize") || text.includes("Malformed Varint");
 }
 
 function isManagedHostUnavailableError(error) {
@@ -10230,16 +10310,88 @@ function normalizeUserDb(db) {
   return db;
 }
 
-function saveUserDb() {
+// An imported official profile makes users.json tens of MB (the archived
+// officialSnapshot alone is most of it), and saveUserDb() is called after nearly
+// every action -- dungeon skips call it once per run. Writing the whole file
+// synchronously each time is what makes skipping crawl. Coalesce the writes and
+// drop indentation once the file is large.
+const USER_DB_SAVE_DEBOUNCE_MS = Math.max(0, Number(process.env.CS_USER_DB_SAVE_DEBOUNCE_MS || 750) || 0);
+const USER_DB_COMPACT_BYTES = Math.max(0, Number(process.env.CS_USER_DB_COMPACT_BYTES || 4 * 1024 * 1024) || 0);
+let userDbSaveTimer = null;
+let userDbSaveDirty = false;
+let userDbCompact = false;
+
+function writeUserDbNow() {
+  userDbSaveDirty = false;
+  if (userDbSaveTimer) {
+    clearTimeout(userDbSaveTimer);
+    userDbSaveTimer = null;
+  }
   fs.mkdirSync(path.dirname(USER_DB_PATH), { recursive: true });
   const tmpPath = `${USER_DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(userDb, jsonUserDbReplacer, 2)}\n`, "utf8");
+  let text = `${JSON.stringify(userDb, jsonUserDbReplacer, userDbCompact ? 0 : 2)}\n`;
+  if (!userDbCompact && USER_DB_COMPACT_BYTES > 0 && text.length > USER_DB_COMPACT_BYTES) {
+    userDbCompact = true;
+    text = `${JSON.stringify(userDb, jsonUserDbReplacer, 0)}\n`;
+  }
+  fs.writeFileSync(tmpPath, text, "utf8");
   fs.renameSync(tmpPath, USER_DB_PATH);
   writeActiveUserSelection(ACTIVE_USER_PATH, userDb.activeUserUid);
 }
 
+function saveUserDb() {
+  if (USER_DB_SAVE_DEBOUNCE_MS <= 0) return writeUserDbNow();
+  userDbSaveDirty = true;
+  if (userDbSaveTimer) return;
+  userDbSaveTimer = setTimeout(() => {
+    userDbSaveTimer = null;
+    if (userDbSaveDirty) writeUserDbNow();
+  }, USER_DB_SAVE_DEBOUNCE_MS);
+}
+
+function flushUserDb() {
+  if (userDbSaveDirty) {
+    try {
+      writeUserDbNow();
+    } catch (err) {
+      console.log(`[user-db] flush failed: ${err.message}`);
+    }
+  }
+}
+
+process.on("exit", flushUserDb);
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    flushUserDb();
+    process.exit(0);
+  });
+}
+
 function jsonUserDbReplacer(_key, value) {
   return typeof value === "bigint" ? value.toString() : value;
+}
+
+// CS_NEW_ACCOUNT_ROSTER_MODE normally only applies when an account is created.
+// Applied here to accounts that already exist too, so changing the mode takes
+// effect on the next login. Re-seeding is skipped when the account was already
+// seeded at the current mode, so this does not run on every login.
+function applyRosterModeToExistingUser(user) {
+  if (!user || NEW_ACCOUNT_ROSTER_MODE === "none") return;
+  const bootstrap = (user.bootstrap && typeof user.bootstrap === "object") ? user.bootstrap : {};
+  const alreadyAtMode = Object.values(bootstrap).some(
+    (entry) => entry && typeof entry === "object" && String(entry.rosterMode || "") === NEW_ACCOUNT_ROSTER_MODE
+  );
+  if (alreadyAtMode) return;
+
+  const result = ensureOfficialNewAccountDefaults(user, {
+    rosterMode: NEW_ACCOUNT_ROSTER_MODE,
+    includeTrophies: SEED_NEW_ACCOUNT_TROPHIES,
+  });
+  console.log(
+    `[user-db] roster-mode-applied uid=${user.userUid || "?"} mode=${NEW_ACCOUNT_ROSTER_MODE} ` +
+      `units=${result.units || 0} ships=${result.ships || 0} operators=${result.operators || 0} changed=${result.changed === true}`
+  );
+  if (result.changed) saveUserDb();
 }
 
 function getOrCreateUserForSteam(loginReq) {
@@ -10248,6 +10400,7 @@ function getOrCreateUserForSteam(loginReq) {
   if (activeUser) {
     attachSteamLoginIdentity(activeUser, loginReq, steamAccountId);
     activeUser.lastLoginAt = new Date().toISOString();
+    applyRosterModeToExistingUser(activeUser);
     return ensureUserDefaults(activeUser);
   }
 
@@ -10256,6 +10409,7 @@ function getOrCreateUserForSteam(loginReq) {
     const user = userDb.users[existingUid];
     attachSteamLoginIdentity(user, loginReq, steamAccountId);
     user.lastLoginAt = new Date().toISOString();
+    applyRosterModeToExistingUser(user);
     return ensureUserDefaults(user);
   }
 
