@@ -1425,21 +1425,8 @@ function chooseDiveSlotEventType(stageID, slotIndex, setIndex, seed, generationS
     return DIVE_EVENT_TYPE.DUNGEON;
   }
 
-  // resolveDiveMapEvent already implements UNIT, ITEM and SUPPLY sectors —
-  // grantDiveUnitEventReward pulls from a 46-unit reinforcement pool, and
-  // SUPPLY tops squads back up — but none of them could ever appear, because
-  // this table only offered DUNGEON, REPAIR and ARTIFACT. That is why a run
-  // never produced reinforcement units.
-  //
-  // The weights are a judgement call, not table data: LUA_DIVE_TEMPLET names a
-  // SLOT_EVENT_GROUP_ID but no such group table ships with the client, and
-  // nothing else in the repo reads that column. DUNGEON stays dominant so the
-  // run is still mostly combat; change the numbers here to retune.
   const weights = [
     [DIVE_EVENT_TYPE.DUNGEON, 32],
-    [DIVE_EVENT_TYPE.UNIT, 9],
-    [DIVE_EVENT_TYPE.ITEM, 8],
-    [DIVE_EVENT_TYPE.SUPPLY, 6],
     ...(!generationState || !generationState.usedRepair ? [[DIVE_EVENT_TYPE.REPAIR, 8]] : []),
     ...(!generationState || !generationState.usedArtifact ? [[DIVE_EVENT_TYPE.ARTIFACT, 9]] : []),
   ];
