@@ -6187,12 +6187,31 @@ function classifyMiscDungeon(dungeonID, stageRow = null, dungeon = null) {
     const trimDungeon = catalog.trimDungeonByDungeonId.get(resolvedDungeonId);
     const trimId = positiveInt(trimDungeon && trimDungeon.TrimID);
     const trim = catalog.trimById.get(trimId);
+    // LUA_TRIM_DUNGEON carries the environmental effects for the run, and nothing
+    // read them: TrimDungeonBC is the dungeon's own condition (BC_TRIM_JUNGLE_01
+    // is the periodic heal on jungle mobs, BC_TRIM_VOLCANO_01 the health
+    // degradation on volcano) and TrimLevelBC is the level-scaled mob buff.
+    // resolveGameLoadBattleConditionIds already falls back to
+    // stage.battleConditionIds, so populating it here is enough to reach the
+    // battle — the fierce branch above resolves its conditions the same way.
+    const trimConditionStrIds = [trimDungeon && trimDungeon.TrimLevelBC]
+      .concat(Array.isArray(trimDungeon && trimDungeon.TrimDungeonBC)
+        ? trimDungeon.TrimDungeonBC
+        : [trimDungeon && trimDungeon.TrimDungeonBC])
+      .filter((strId) => strId);
+    const trimBattleConditionIds = uniquePositiveIntList(
+      trimConditionStrIds.map((strId) => getBattleConditionIdByStrId(strId))
+    );
     return {
       mode: "trim",
       gameType: NGT_TRIM,
       trimId,
+      // TrimLevel_Low is the bottom of the dungeon's band, not the level the
+      // player selected; the run's own level overrides this where the active
+      // trim state is known.
       trimLevel: Math.max(1, positiveInt(trimDungeon && trimDungeon.TrimLevel_Low) || 1),
       trimStageList: catalog.trimDungeonsByTrimId.get(trimId) || [],
+      battleConditionIds: trimBattleConditionIds,
       stageReqItemId: positiveInt(trim && trim.m_StageReqItemID),
       stageReqItemCount: Math.max(0, Number(trim && trim.m_StageReqItemCount) || 0),
     };
