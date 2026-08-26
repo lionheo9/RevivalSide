@@ -18,34 +18,37 @@ for (const [packetId, handler] of handlers) {
   assert(handler.fileName, `packet ${packetId} has no source file`);
 }
 
+// Handler file names use the host path separator, so compare on forward slashes.
+const toPosixPath = (value) => String(value).split(path.sep).join("/");
+
 const specialistOwners = new Map([
-  [226, "modules\\profile\\handlers\\"],
-  [844, "modules\\misc-stages\\handlers\\"],
-  [855, "modules\\simulation\\handlers\\"],
-  [1000, "modules\\equipment-pipeline\\handlers\\"],
-  [1400, "modules\\unit-growth\\handlers\\"],
-  [1438, "modules\\collection\\handlers\\"],
-  [1600, "modules\\deck-pipeline\\handlers\\"],
-  [1614, "modules\\admin\\handlers\\"],
-  [1620, "modules\\mission\\handlers\\"],
-  [1646, "modules\\lobby\\handlers\\"],
-  [2000, "modules\\world-map\\handlers\\"],
-  [2400, "modules\\shop\\handlers\\"],
-  [2608, "modules\\stamina\\handlers\\"],
-  [2800, "modules\\contract\\handlers\\"],
-  [3008, "modules\\event-pass\\handlers\\"],
-  [3600, "modules\\office\\handlers\\"],
-  [3800, "modules\\admin\\handlers\\"],
-  [4100, "modules\\private-pvp\\handlers\\"],
-  [4117, "modules\\private-pvp\\handlers\\"],
-  [4123, "modules\\private-pvp\\handlers\\"],
+  [226, "modules/profile/handlers/"],
+  [844, "modules/misc-stages/handlers/"],
+  [855, "modules/simulation/handlers/"],
+  [1000, "modules/equipment-pipeline/handlers/"],
+  [1400, "modules/unit-growth/handlers/"],
+  [1438, "modules/collection/handlers/"],
+  [1600, "modules/deck-pipeline/handlers/"],
+  [1614, "modules/admin/handlers/"],
+  [1620, "modules/mission/handlers/"],
+  [1646, "modules/lobby/handlers/"],
+  [2000, "modules/world-map/handlers/"],
+  [2400, "modules/shop/handlers/"],
+  [2608, "modules/stamina/handlers/"],
+  [2800, "modules/contract/handlers/"],
+  [3008, "modules/event-pass/handlers/"],
+  [3600, "modules/office/handlers/"],
+  [3800, "modules/admin/handlers/"],
+  [4100, "modules/private-pvp/handlers/"],
+  [4117, "modules/private-pvp/handlers/"],
+  [4123, "modules/private-pvp/handlers/"],
 ]);
 
 for (const [packetId, expectedPrefix] of specialistOwners) {
   const handler = handlers.get(packetId);
   assert(handler, `missing specialist request handler ${packetId}`);
   assert(
-    String(handler.fileName).startsWith(expectedPrefix),
+    toPosixPath(handler.fileName).startsWith(expectedPrefix),
     `packet ${packetId} is owned by ${handler.fileName}; expected ${expectedPrefix}`
   );
 }

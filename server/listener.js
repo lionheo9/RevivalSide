@@ -447,10 +447,34 @@ const MIRROR_PUBLIC_BASE_URL =
   process.env.CS_HTTP_MIRROR_BASE_URL || `http://${MIRROR_PUBLIC_HOST}:${HTTP_MIRROR_PORT}`;
 const USER_DB_PATH = process.env.CS_USER_DB_PATH || path.join(ROOT_DIR, "server-data", "users.json");
 const ACTIVE_USER_PATH = resolveActiveUserPath(USER_DB_PATH, process.env.CS_ACTIVE_USER_PATH || "");
+// An imported official profile makes users.json tens of MB (the archived
+// officialSnapshot alone is most of it), and saveUserDb() is called after nearly
+// every action -- dungeon skips call it once per run. Writing the whole file
+// synchronously each time is what makes skipping crawl. Coalesce the writes and
+// drop indentation once the file is large.
+// Declared here rather than beside saveUserDb() so module-load-time saves
+// (deck-reference repair, JOIN_LOBBY_ACK dumps) do not hit the temporal dead zone.
+const USER_DB_SAVE_DEBOUNCE_MS = Math.max(0, Number(process.env.CS_USER_DB_SAVE_DEBOUNCE_MS || 750) || 0);
+const USER_DB_COMPACT_BYTES = Math.max(0, Number(process.env.CS_USER_DB_COMPACT_BYTES || 4 * 1024 * 1024) || 0);
+let userDbSaveTimer = null;
+let userDbSaveDirty = false;
+let userDbCompact = false;
+
 const SERVER_TIME_STATE_PATH = process.env.CS_SERVER_TIME_STATE_PATH || path.join(ROOT_DIR, "server-data", "server-time.json");
 const USER_MANAGER_ENABLED = process.env.CS_USER_MANAGER !== "0";
 const USER_MANAGER_BASE_PATH = process.env.CS_USER_MANAGER_BASE_PATH || "/user-manager";
 const USER_MANAGER_ALLOW_REMOTE = process.env.CS_USER_MANAGER_ALLOW_REMOTE === "1";
+
+// Defaults match what this builder used to hardcode, so an account that has
+// never touched the options screen serializes exactly as before.
+const DEFAULT_USER_OPTIONS = Object.freeze({
+  actionCameraType: 1, // ActionCameraType.All
+  trackCamera: true,
+  viewSkillCutIn: true,
+  playCutscene: false,
+  autoSyncFriendDeck: true,
+  defaultPvpAutoRespawn: 0,
+});
 
 const COMBAT_STATE_ID = Object.freeze({
   IDLE: 12,
@@ -10677,17 +10701,6 @@ function buildAsyncUnitEquipData() {
   return Buffer.concat([writeNullableObject(buildAsyncUnitData()), writeObjectList([])]);
 }
 
-// Defaults match what this builder used to hardcode, so an account that has
-// never touched the options screen serializes exactly as before.
-const DEFAULT_USER_OPTIONS = Object.freeze({
-  actionCameraType: 1, // ActionCameraType.All
-  trackCamera: true,
-  viewSkillCutIn: true,
-  playCutscene: false,
-  autoSyncFriendDeck: true,
-  defaultPvpAutoRespawn: 0,
-});
-
 function getSavedUserOptions(user) {
   const saved = user && user.options && typeof user.options === "object" ? user.options : {};
   return {
@@ -11108,17 +11121,6 @@ function normalizeUserDb(db) {
   if (db.activeUserUid && !db.users[db.activeUserUid]) db.activeUserUid = "";
   return db;
 }
-
-// An imported official profile makes users.json tens of MB (the archived
-// officialSnapshot alone is most of it), and saveUserDb() is called after nearly
-// every action -- dungeon skips call it once per run. Writing the whole file
-// synchronously each time is what makes skipping crawl. Coalesce the writes and
-// drop indentation once the file is large.
-const USER_DB_SAVE_DEBOUNCE_MS = Math.max(0, Number(process.env.CS_USER_DB_SAVE_DEBOUNCE_MS || 750) || 0);
-const USER_DB_COMPACT_BYTES = Math.max(0, Number(process.env.CS_USER_DB_COMPACT_BYTES || 4 * 1024 * 1024) || 0);
-let userDbSaveTimer = null;
-let userDbSaveDirty = false;
-let userDbCompact = false;
 
 function writeUserDbNow() {
   userDbSaveDirty = false;
