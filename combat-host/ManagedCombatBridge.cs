@@ -28,10 +28,6 @@ internal static class ManagedCombatBridge
     private const float ManagedFrameDelta = 0.033333335f;
     private const int ManagedMaxCatchUpFrames = 3;
     private const int ManagedActionPrimeFrames = 1;
-    // Longest deployment cut-in worth waiting out before applying the next
-    // deploy; at ManagedFrameDelta this is several seconds, far beyond any real
-    // stop, and only bounds a pathological case.
-    private const int ManagedWorldStopMaxWaitFrames = 240;
     private const int QuietGameSyncPayloadBytes = 64;
     private const float ClientSyncLeadSeconds = 0.4f;
 
@@ -1710,36 +1706,8 @@ internal static class ManagedCombatBridge
             }
         }
 
-        // Awakened units stop the world when they deploy. NKMGame queues those
-        // stops in m_qEventTimeStop and ProcessStopTime drains exactly one per
-        // window — it returns early while m_fWorldStopTime > 0 — so two stops
-        // always run back to back and their durations add.
-        //
-        // In a normal dungeon that is invisible, because deploys are staggered
-        // and each cut-in gets its own window. Dive auto-battle sends both
-        // deploys at the same game time, so the client renders both cut-ins
-        // during the first window and the second window then runs with nothing
-        // to show: the stall reported in game.
-        //
-        // Letting an in-flight stop finish before applying the next deploy
-        // restores the staggered behaviour. This is a no-op wherever a deploy
-        // does not land during an active stop, which is why normal dungeons are
-        // unchanged — the wait simply never triggers there.
-        private List<HostPacket> WaitOutActiveWorldStop()
-        {
-            var drained = new List<HostPacket>();
-            for (var frame = 0; frame < ManagedWorldStopMaxWaitFrames; frame += 1)
-            {
-                if (ReadFloat(runtime.GetField(server, "m_fWorldStopTime"), 0f) <= 0f) break;
-                drained.AddRange(UpdateAndDrain(ManagedFrameDelta, 1));
-            }
-            return drained;
-        }
-
         public List<HostPacket> HandleDeploy(RespawnReq req, int teamTypeValue)
         {
-            // Drain any deployment cut-in already running before this one lands.
-            var pending = WaitOutActiveWorldStop();
             var request = runtime.Create("ClientPacket.Game.NKMPacket_GAME_RESPAWN_REQ");
             var requestedUnitUid = ParseLong(req.UnitUID);
             runtime.SetField(request, "unitUID", requestedUnitUid);
@@ -1765,7 +1733,7 @@ internal static class ManagedCombatBridge
             runtime.SetField(ack, "unitUID", respawnUnitUid);
             runtime.SetField(ack, "assistUnit", req.AssistUnit);
 
-            var packets = new List<HostPacket>(pending)
+            var packets = new List<HostPacket>
             {
                 runtime.SerializePacket(ack, GameRespawnAck, "managed-respawn")
             };
