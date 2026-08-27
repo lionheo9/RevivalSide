@@ -1910,6 +1910,18 @@ internal static class ManagedCombatBridge
             }
         }
 
+        // Deployment cut-ins stop the world, and NKMGame.ProcessStopTime drains
+        // m_qEventTimeStop one stop per window, so two stops queued in the same
+        // frame run back to back and their durations add. Whether that happens
+        // depends on two auto-respawns landing on the same frame, which is why
+        // the stall comes and goes. Under CS_COMBAT_HOST_VERBOSE the sync label
+        // records each stop as it starts, and the listener already prints labels
+        // as [capture-game:<label>], so a run's log shows whether stops began
+        // back to back and how deep the queue was.
+        private static readonly bool WorldStopDiagnostics =
+            (Environment.GetEnvironmentVariable("CS_COMBAT_HOST_VERBOSE") ?? "") is "1" or "true" or "TRUE";
+        private float lastObservedWorldStopTime;
+
         public List<HostPacket> UpdateAndDrain(float delta, int frames = 1)
         {
             var frameCount = Math.Max(1, frames);
@@ -1918,7 +1930,20 @@ internal static class ManagedCombatBridge
             for (var index = 0; index < frameCount; index += 1)
             {
                 runtime.Invoke(server, "Update", ScaleFrameDeltaForRuntimeSpeed(frameDelta));
-                var framePackets = DrainCombatPackets($"managed-session-{sessionId}");
+                var label = $"managed-session-{sessionId}";
+                if (WorldStopDiagnostics)
+                {
+                    var stopNow = ReadFloat(runtime.GetField(server, "m_fWorldStopTime"), 0f);
+                    if (stopNow > 0f && lastObservedWorldStopTime <= 0f)
+                    {
+                        var queued = runtime.GetField(server, "m_qEventTimeStop") is IEnumerable pending
+                            ? pending.Cast<object>().Count()
+                            : -1;
+                        label += $"|worldstop-start dur={stopNow.ToString("0.###", CultureInfo.InvariantCulture)} stillQueued={queued}";
+                    }
+                    lastObservedWorldStopTime = stopNow;
+                }
+                var framePackets = DrainCombatPackets(label);
                 if (!framePackets.Any(packet => packet.PacketId == GameSync) && IsRuntimeInPlayState())
                 {
                     framePackets.AddRange(FlushSyncDataPackAndDrain());
