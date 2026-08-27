@@ -118,6 +118,9 @@ const DIVE_DUNGEON_PREFIX_BY_SECTOR = Object.freeze({
   [DIVE_SECTOR_TYPE.EUCLID_HARD]: "POINCARE",
 });
 const DIVE_EVENT_TYPES = new Set(Object.values(DIVE_EVENT_TYPE));
+// Matches DUNGEON_SKIP_MAX_RUNS in server/listener.js; override with
+// CS_DUNGEON_SKIP_MAX_RUNS so every mode's skip shares one bound.
+const DIVE_SKIP_MAX_RUNS = Math.max(1, Number(process.env.CS_DUNGEON_SKIP_MAX_RUNS || 9999) || 9999);
 const DIVE_ARTIFACT_LIMIT = 8;
 const DIVE_ARTIFACT_CHOICE_COUNT = 3;
 const DIVE_SQUAD_STARTING_SUPPLY = 99;
@@ -2188,7 +2191,7 @@ function cloneDivePlayerBase(base = {}) {
 
 function skipDive(user, req, options = {}) {
   const stageID = positiveInt(req.stageId) || firstDiveStageId();
-  const skipCount = Math.max(1, Math.min(99, Number(req.skipCount || 1) || 1));
+  const skipCount = Math.max(1, Math.min(DIVE_SKIP_MAX_RUNS, Number(req.skipCount || 1) || 1));
   const templet = getDiveTemplet(stageID);
   const rewards = [];
   const costItems = [];
