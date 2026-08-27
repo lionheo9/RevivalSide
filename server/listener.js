@@ -181,6 +181,11 @@ function envFlag(...keys) {
   });
 }
 
+// How many runs a single skip request may resolve. The client's own dialog caps
+// well below this; the bound only stops a malformed skipCount from resolving an
+// unbounded number of runs in one request. Override with CS_DUNGEON_SKIP_MAX_RUNS.
+const DUNGEON_SKIP_MAX_RUNS = Math.max(1, Number(process.env.CS_DUNGEON_SKIP_MAX_RUNS || 9999) || 9999);
+
 function envFlagDefault(defaultValue, ...keys) {
   for (const key of keys) {
     const value = process.env[key];
@@ -4333,7 +4338,7 @@ function buildDungeonSkipAckPayload(socket, req = {}) {
   const dungeonId = Number(req.dungeonId || 0);
   const stage = getGenericStageForRequest({ dungeonID: dungeonId }) || getGenericStageForRequest({ stageID: stageIdForDungeonId(dungeonId), dungeonID: dungeonId });
   const stageId = Number((stage && stage.stageId) || stageIdForDungeonId(dungeonId) || 0);
-  const skipCount = clamp(Number(req.skip || 1) || 1, 1, 99);
+  const skipCount = clamp(Number(req.skip || 1) || 1, 1, DUNGEON_SKIP_MAX_RUNS);
   const unitUids = Array.isArray(req.unitUids) ? req.unitUids : [];
   const rewardSets = [];
   const skipPhaseMs = { loot: 0, exp: 0, dungeonClear: 0, unlock: 0, missionTrack: 0, rewardSet: 0, save: 0 };
@@ -8603,7 +8608,7 @@ function buildTrimResultState(user, dynamicGame, dungeonId, stageId, win) {
 function buildTrimDungeonSkipAckPayload(req = {}, user = null) {
   const trimId = positiveInt(req.trimId || req.TrimID);
   const trimLevel = Math.max(1, positiveInt(req.trimLevel || req.TrimLevel) || 1);
-  const skipCount = Math.max(1, Math.min(TRIM_SKIP_MAX_RUNS, positiveInt(req.skipCount) || 1));
+  const skipCount = Math.max(1, Math.min(DUNGEON_SKIP_MAX_RUNS, positiveInt(req.skipCount) || 1));
 
   const state = ensureMiscStageState(user);
   const history = state && state.trim && typeof state.trim.history === "object" ? state.trim.history : null;
@@ -10628,10 +10633,6 @@ function buildBackgroundInfoData(user) {
 function buildTrimIntervalData() {
   return Buffer.concat([writeSignedVarInt(0), writeSignedVarInt(0), writeSignedVarInt(0)]);
 }
-
-// The client's skip dialog tops out well below this; the cap only stops a
-// malformed skipCount from minting unbounded rewards in one request.
-const TRIM_SKIP_MAX_RUNS = 100;
 
 function buildTrimClearDataList(user = null) {
   const history = user && user.miscStages && user.miscStages.trim && user.miscStages.trim.history;
