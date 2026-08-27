@@ -1926,6 +1926,7 @@ internal static class ManagedCombatBridge
         // |worldstop-watch so a log always proves the watch was live.
         private float lastObservedWorldStopTime;
         private bool worldStopWatchAnnounced;
+        private int lastObservedLiveUnitCount = -1;
 
         public List<HostPacket> UpdateAndDrain(float delta, int frames = 1)
         {
@@ -1950,6 +1951,23 @@ internal static class ManagedCombatBridge
                     label += $"|worldstop-start dur={stopNow.ToString("0.###", CultureInfo.InvariantCulture)} stillQueued={queued}";
                 }
                 lastObservedWorldStopTime = stopNow;
+
+                // The server itself never enters a world stop — twelve battles
+                // produced no worldstop-start — so the stacking happens in the
+                // client's own NKMGame after it receives the spawns. What this
+                // side controls is how many units enter play on one frame: two
+                // awakened units spawning together give the client two cut-ins
+                // to queue, and its ProcessStopTime drains one stop per window.
+                // Record any frame that adds more than one unit.
+                if (runtime.GetField(server, "m_dicNKMUnit") is IDictionary liveUnits)
+                {
+                    var liveNow = liveUnits.Count;
+                    if (lastObservedLiveUnitCount >= 0 && liveNow - lastObservedLiveUnitCount > 1)
+                    {
+                        label += $"|multispawn added={liveNow - lastObservedLiveUnitCount} live={liveNow}";
+                    }
+                    lastObservedLiveUnitCount = liveNow;
+                }
                 var framePackets = DrainCombatPackets(label);
                 if (!framePackets.Any(packet => packet.PacketId == GameSync) && IsRuntimeInPlayState())
                 {
