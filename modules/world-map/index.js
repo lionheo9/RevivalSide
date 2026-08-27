@@ -1943,6 +1943,11 @@ function suicideDiveSquad(user, deckIndex, options = {}) {
 // m_listAssistUnitData in order, so the order here is the order they arrive).
 // Squads that are wiped or otherwise unavailable are skipped.
 function buildDiveAssistUnits(user, dive, activeDeckIndex, options = {}) {
+  // Kill switch for A/B testing the reinforcement slot against the deployment
+  // cut-in stall. Setting CS_DIVE_ASSIST_UNITS=0 keeps the squad count and every
+  // other part of the run identical and removes only the assist units, which
+  // taking fewer squads into the dive does not.
+  if (!envFlagDefault(true, "CS_DIVE_ASSIST_UNITS")) return [];
   const squads = (dive && dive.player && dive.player.squads) || {};
   const assistUnits = [];
   const deckIndexes = Object.values(squads)
