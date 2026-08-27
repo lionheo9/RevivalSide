@@ -1918,9 +1918,14 @@ internal static class ManagedCombatBridge
         // records each stop as it starts, and the listener already prints labels
         // as [capture-game:<label>], so a run's log shows whether stops began
         // back to back and how deep the queue was.
-        private static readonly bool WorldStopDiagnostics =
-            (Environment.GetEnvironmentVariable("CS_COMBAT_HOST_VERBOSE") ?? "") is "1" or "true" or "TRUE";
+        // Unconditional: one float read per frame, which measured no difference
+        // across 80 sync frames. Gating it behind a flag made an empty log
+        // ambiguous — absence of markers could equally mean the flag was unset —
+        // and the whole point is to distinguish "no world stop happened" from
+        // "not instrumented". The first sync of every battle carries
+        // |worldstop-watch so a log always proves the watch was live.
         private float lastObservedWorldStopTime;
+        private bool worldStopWatchAnnounced;
 
         public List<HostPacket> UpdateAndDrain(float delta, int frames = 1)
         {
@@ -1931,18 +1936,20 @@ internal static class ManagedCombatBridge
             {
                 runtime.Invoke(server, "Update", ScaleFrameDeltaForRuntimeSpeed(frameDelta));
                 var label = $"managed-session-{sessionId}";
-                if (WorldStopDiagnostics)
+                if (!worldStopWatchAnnounced)
                 {
-                    var stopNow = ReadFloat(runtime.GetField(server, "m_fWorldStopTime"), 0f);
-                    if (stopNow > 0f && lastObservedWorldStopTime <= 0f)
-                    {
-                        var queued = runtime.GetField(server, "m_qEventTimeStop") is IEnumerable pending
-                            ? pending.Cast<object>().Count()
-                            : -1;
-                        label += $"|worldstop-start dur={stopNow.ToString("0.###", CultureInfo.InvariantCulture)} stillQueued={queued}";
-                    }
-                    lastObservedWorldStopTime = stopNow;
+                    worldStopWatchAnnounced = true;
+                    label += "|worldstop-watch";
                 }
+                var stopNow = ReadFloat(runtime.GetField(server, "m_fWorldStopTime"), 0f);
+                if (stopNow > 0f && lastObservedWorldStopTime <= 0f)
+                {
+                    var queued = runtime.GetField(server, "m_qEventTimeStop") is IEnumerable pending
+                        ? pending.Cast<object>().Count()
+                        : -1;
+                    label += $"|worldstop-start dur={stopNow.ToString("0.###", CultureInfo.InvariantCulture)} stillQueued={queued}";
+                }
+                lastObservedWorldStopTime = stopNow;
                 var framePackets = DrainCombatPackets(label);
                 if (!framePackets.Any(packet => packet.PacketId == GameSync) && IsRuntimeInPlayState())
                 {
