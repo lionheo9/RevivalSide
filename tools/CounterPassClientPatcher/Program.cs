@@ -113,6 +113,7 @@ if (options.ApplyGearInventoryStateRepair && PatchGearInventoryStateRepair(modul
 if (options.ApplyEpisodeProgressDifficultyFix && PatchEpisodeProgressDifficultyFix(module)) patches.Add("episode-progress-difficulty-fix");
 if (options.ApplyOperatorContractCategoryFix && PatchOperatorContractCategoryFix(module)) patches.Add("operator-contract-category-fix");
 if (options.ApplyFriendlyPvpUiFix && PatchFriendlyPvpUiFix(module)) patches.Add("friendly-pvp-ui-fix");
+if (options.OperationSkipMaxCount > 0 && PatchOperationSkipMaxCount(module, options.OperationSkipMaxCount)) patches.Add($"operation-skip-max-count={options.OperationSkipMaxCount}");
 if (options.ApplySteamLocalLogin && PatchSteamLocalLogin(module)) patches.Add("steam-local-login");
 if (options.ApplyFrozenOfficialUpdateBypass && PatchFrozenOfficialUpdateBypass(module, options.FrozenServerInfoUrl)) patches.Add("frozen-official-update-bypass");
 var changed = patches.Count > 0;
@@ -504,6 +505,92 @@ static bool IsValidEnvKey(string key)
     if (string.IsNullOrWhiteSpace(key)) return false;
     if (!char.IsLetter(key[0]) && key[0] != '_') return false;
     return key.All(ch => char.IsLetterOrDigit(ch) || ch == '_');
+}
+
+// The stage-skip dialog's ceiling lives in the client, not the server:
+// NKCUIOperationSkip.GetMaxCount returns
+//     Mathf.Min(new[] { 99, m_MaxCount, affordableByDungeonCost, affordableBySkipCost })
+// and SetData/.ctor seed the same 99. Raising the server's clamp alone changes
+// nothing, because the dialog will not let the player ask for more.
+//
+// Every 99 in this type is that ceiling, so rewrite them all. Affordability is
+// untouched — the player still cannot skip more runs than they can pay for.
+static bool PatchOperationSkipMaxCount(ModuleDefinition module, int maxCount)
+{
+    var type = FindTypeDefinition(module, "NKC.UI.NKCUIOperationSkip");
+    if (type == null) return false;
+    if (HasOperationSkipMaxCountPatch(module, maxCount)) return false;
+
+    var changed = false;
+    foreach (var method in type.Methods)
+    {
+        if (!method.HasBody) continue;
+        var rewrote = false;
+        foreach (var instruction in method.Body.Instructions)
+        {
+            // The stock ceiling, still short-form.
+            var isStockCeiling = instruction.OpCode == OpCodes.Ldc_I4_S
+                && instruction.Operand is sbyte stock
+                && stock == 99;
+            // A ceiling this patch wrote earlier, so the value can be retuned
+            // without restoring the backup first. Long-form ldc.i4 above the
+            // sbyte range cannot be one of this type's own structural constants
+            // (array indices and lengths, all 0..4), so it can only be ours.
+            var isPreviousCeiling = instruction.OpCode == OpCodes.Ldc_I4
+                && instruction.Operand is int previous
+                && previous > sbyte.MaxValue;
+            if (!isStockCeiling && !isPreviousCeiling) continue;
+            instruction.OpCode = OpCodes.Ldc_I4;
+            instruction.Operand = maxCount;
+            rewrote = true;
+        }
+        if (!rewrote) continue;
+        // ldc.i4.s is two bytes and ldc.i4 is five, so the body grew. Any short
+        // branch spanning a rewritten constant could now overflow its sbyte
+        // offset, and this project does not carry Mono.Cecil.Rocks to relax them
+        // automatically — widen them all instead. Long-form branches always fit.
+        ExpandShortBranches(method.Body);
+        changed = true;
+    }
+    return changed;
+}
+
+static bool HasOperationSkipMaxCountPatch(ModuleDefinition module, int maxCount)
+{
+    var type = FindTypeDefinition(module, "NKC.UI.NKCUIOperationSkip");
+    if (type == null) return false;
+    return type.Methods.Any(method =>
+        method.HasBody
+        && method.Body.Instructions.Any(instruction =>
+            instruction.OpCode == OpCodes.Ldc_I4
+            && instruction.Operand is int value
+            && value == maxCount));
+}
+
+static void ExpandShortBranches(MethodBody body)
+{
+    foreach (var instruction in body.Instructions)
+    {
+        var expanded = instruction.OpCode.Code switch
+        {
+            Code.Br_S => OpCodes.Br,
+            Code.Brfalse_S => OpCodes.Brfalse,
+            Code.Brtrue_S => OpCodes.Brtrue,
+            Code.Beq_S => OpCodes.Beq,
+            Code.Bge_S => OpCodes.Bge,
+            Code.Bgt_S => OpCodes.Bgt,
+            Code.Ble_S => OpCodes.Ble,
+            Code.Blt_S => OpCodes.Blt,
+            Code.Bne_Un_S => OpCodes.Bne_Un,
+            Code.Bge_Un_S => OpCodes.Bge_Un,
+            Code.Bgt_Un_S => OpCodes.Bgt_Un,
+            Code.Ble_Un_S => OpCodes.Ble_Un,
+            Code.Blt_Un_S => OpCodes.Blt_Un,
+            Code.Leave_S => OpCodes.Leave,
+            _ => default(OpCode?),
+        };
+        if (expanded.HasValue) instruction.OpCode = expanded.Value;
+    }
 }
 
 static bool PatchFriendlyPvpUiFix(ModuleDefinition module)
@@ -3872,6 +3959,7 @@ sealed record PatchOptions(
     bool ApplyEpisodeProgressDifficultyFix,
     bool ApplyOperatorContractCategoryFix,
     bool ApplyFriendlyPvpUiFix,
+    int OperationSkipMaxCount,
     bool ApplySteamLocalLogin,
     bool ApplyFrozenOfficialUpdateBypass,
     string FrozenServerInfoUrl)
@@ -3916,6 +4004,9 @@ sealed record PatchOptions(
             ApplyEpisodeProgressDifficultyFix: !HasArg(args, "--no-episode-progress-difficulty-fix"),
             ApplyOperatorContractCategoryFix: !HasArg(args, "--no-operator-contract-category-fix"),
             ApplyFriendlyPvpUiFix: !HasArg(args, "--no-friendly-pvp-ui-fix"),
+            OperationSkipMaxCount: ParseOperationSkipMaxCount(
+                ReadArgValue(args, "--operation-skip-max-count")
+                ?? Environment.GetEnvironmentVariable("CS_OPERATION_SKIP_MAX_COUNT")),
             ApplySteamLocalLogin: (envSteamLocalLoginEnabled == true || HasArg(args, "--include-steam-local-login"))
                 && !HasArg(args, "--no-steam-local-login"),
             ApplyFrozenOfficialUpdateBypass: (envFrozenOfficialUpdateBypassEnabled == true || HasArg(args, "--include-frozen-official-update-bypass"))
@@ -3965,6 +4056,15 @@ sealed record PatchOptions(
         if (host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)) return true;
         if (host.Equals("::1", StringComparison.OrdinalIgnoreCase)) return true;
         return false;
+    }
+
+    // 0 disables the patch and leaves the client's own 99 in place.
+    private static int ParseOperationSkipMaxCount(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return 9999;
+        if (!int.TryParse(value.Trim(), out var parsed)) return 9999;
+        if (parsed <= 0) return 0;
+        return Math.Min(parsed, 999999);
     }
 
     private static bool? ReadEnvFlag(params string[] keys)
