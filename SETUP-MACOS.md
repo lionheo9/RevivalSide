@@ -26,6 +26,9 @@ It only kills a process whose command line is RevivalSide's own (`cs-listener.js
 `revivalside-launcher-backend.js`, `CombatHost`). Anything else on those ports is
 reported and the script exits rather than killing it.
 
+`./start.sh --metal-hud` adds Apple's frame overlay to the game window (§13.5);
+`--no-metal-hud` forces it off. `./start.sh --help` lists them.
+
 Manual equivalent:
 
 ```bash
@@ -775,7 +778,11 @@ server/listener.js                      ACK fallback, roster-on-existing, deboun
                                         options (§6.3)
 packet-handlers/1636-game-option-       persist options instead of only echoing
   change-req.js
-tools/revivalside-launcher-backend.js   launchClient via cxstart
+tools/revivalside-launcher-backend.js   launchClient via cxstart, Metal HUD (§13.5)
+tools/check-revivalside-launcher-        Metal HUD launch-environment guard
+  backend.js
+tools/CounterPassClientPatcher/         120 FPS frame-limit option (§13)
+  Program.cs
 ```
 
 Since the §12 merge, these also carry upstream feature code, not just macOS
@@ -960,3 +967,170 @@ the JS did. The client is the specification.
 - Trim score is always 0 (`LUA_TRIM_POINT` unread).
 - `buildTrimIntervalInfoNotPayload` reports `trimIntervalId = 0`.
 - Gacha ceiling — the user intends to redesign it rather than restore it.
+
+---
+
+## 13. 120 FPS and the Metal HUD (2026-08-28)
+
+### 13.1 Game time is not frame-dependent — verified before touching anything
+
+The worry with raising a frame cap is that the simulation advances per *frame*
+rather than per *second*, so more frames means faster combat. It does not, on
+either side.
+
+**Authoritative side: a fixed 1/30 accumulator, no matter what the renderer
+does.** `NKCLocalServerManager.Update(dt)` banks `Time.deltaTime` and calls
+`UpdateInner(0.033333335f)` once per whole step:
+
+```
+updateTime += dt
+while (updateTime >= 1/30) { updateTime -= 1/30; UpdateInner(1/30); }
+```
+
+RevivalSide's own host uses the same constant —
+`ManagedFrameDelta = 0.033333335f` (`combat-host/ManagedCombatBridge.cs:28`),
+clamped to at most 3 catch-up frames per call and driven by
+`DYNAMIC_BATTLE_SYNC_INTERVAL_MS` = 33 ms (`combat-handler/index.js:427`).
+`NKMGameServerHost.Update(delta)` then advances
+`m_GameTime += delta * m_GameSpeed` and hands that delta to every subsystem, so
+the tick is a real-time step, not a frame counter.
+
+**Client side: delta-scaled, and it consumes syncs by game time, not by frame
+count.** `NKC_SCEN_GAME.ScenUpdate` calls
+`NKCGameClient.Update(Time.deltaTime)`, which multiplies by the speed factor and
+calls `UpdateInner` — no accumulator, so the client's copy of the game does step
+once per rendered frame. That copy is presentation and prediction only; outcomes
+arrive in `GAME_SYNC`, and `NKCGameClient.SyncGameTimer` applies a queued sync
+only once `m_GameTime` has passed the packet's own `m_fGameTime`. Frame rate
+changes how finely that gap is walked, never how far.
+
+The only two hardcoded 1/60 constants left in the client are caps on how much a
+single frame may add to the "no packet received" watchdogs —
+`m_fLastRecvTime` in `NKCGameClient.UpdateInner` and `m_fNoSyncDataTime` in
+`ProcessSyncDataLatency`:
+
+```
+if (m_fDeltaTime >= 1/60) accumulator += 1/60; else accumulator += m_fDeltaTime;
+```
+
+A frame shorter than 1/60 banks its real delta, so at 120 both watchdogs keep
+true wall-clock time — identical to 60. **30 is the odd one out**: it accumulates
+at half speed, so its nominal 10 s reconnect timeout is really 20 s. Raising the
+cap makes those timers *more* correct, not less.
+
+`Data/globalgamemanagers` has `vSyncCount = 0` on both quality levels, so
+`Application.targetFrameRate` is the thing that actually decides.
+
+### 13.2 The patch
+
+`tools/CounterPassClientPatcher/Program.cs`, `PatchGameFrameLimit`, applied
+automatically with every other client patch:
+
+| Target | Change |
+| --- | --- |
+| `NKCGameOptionData.GetFrameLimit()` | body rewritten whole: `0 → 30`, `1 → 60`, anything higher → the configured ceiling |
+| `NKCUIGameOptionGraphic.Init` | label array grown from 2 to 3 entries with a literal `"120 FPS"`, and the slot-5 button's `max` raised from 1 to 2 so `NKCUIGameOptionMultiStateButton` cycles through it |
+| `NKCGameOptionData.SetSpineHalfUpdate` + `ApplyToGame` | `frameLimit == Sixty` → `frameLimit != Thirty` |
+
+That last one is not cosmetic. `Spine.Unity.SkeletonGraphic.UseHalfUpdate` is
+what Normal animation quality buys, and both writers gated it on
+`== Sixty` — so selecting 120 would have silently promoted every UI skeleton to
+a full-rate update. `NKCAnimSpine.Update` already asks the question the other way
+(`if (GameFrameLimit == Thirty) halfUpdate = false`); the patch makes the other
+two agree with it. At 120 with Normal quality, Spine now runs at 60 — the same
+halving 60 gets.
+
+`GET_STRING_OPTION_30_FPS` / `_60_FPS` resolve to the literals `"30 FPS"` and
+`"60 FPS"` in both the English and Korean tables, so an untranslated `"120 FPS"`
+matches the row it sits in.
+
+The enum is left alone. `GraphicOptionGameFrameLimit.ENUM_COUNT` is still 2 and
+nothing in the client range-checks the field: `LoadLocal` reads the PlayerPrefs
+int unclamped (default 1) and `Save` writes it straight back, so the third state
+persists across relaunch exactly like the other two. It is a **local** option —
+`NKM_LOCAL_SAVE_GAME_OPTION_GRAPHIC_GAME_FRAME_LIMIT` in PlayerPrefs, not
+`NKMUserOption` — so unlike §6.3 there is nothing for the server to store.
+
+### 13.3 Tuning it
+
+| Knob | Default | Effect |
+| --- | --- | --- |
+| `CS_GAME_FRAME_LIMIT_MAX` (or `--game-frame-limit-max <n>`) | 120 | the third option's value, clamped to 61–1000 |
+| same, set to `0` | — | skips the patch and leaves the stock 30/60 pair |
+
+Re-running with a different number retunes in place (the `GetFrameLimit` body is
+rewritten whole rather than edited), and running twice with the same number is a
+no-op — the patcher reports `already patched`. `--status` prints
+`[counter-pass-patch] game-frame-limit-max=120`; on an unpatched DLL it reads
+`60`.
+
+### 13.4 Deliberately not changed
+
+- **The 30 Hz server tick stays.** `ManagedFrameDelta` is the same constant the
+  client's own local server uses. Raising it would move combat maths, not
+  smoothness, and would desync the host from what the client expects.
+- **The graphic-quality presets.** `SetGameOptionDataByGrahpicQuality` still
+  writes frame limit 0 or 1, so picking a preset drops 120 back to 60 — the same
+  way it already drops 60 to 30.
+- **The two boot-time `targetFrameRate = 30` constants.**
+  `NKCScenManager.Awake` sets it before `NKCScenManager.Start` applies the saved
+  option a moment later, and `NKCPatcherManager.Init` is only reachable from the
+  updater coroutine that the frozen-official-update bypass skips.
+
+### 13.5 Metal HUD — why `launchctl setenv` cannot work here
+
+There is no in-game toggle to build. The Metal HUD is drawn by the driver, and
+Metal reads `MTL_HUD_ENABLED` once as the process comes up — nothing running
+inside the client can turn it on afterwards. So it is a launch-time decision:
+
+```bash
+./start.sh --metal-hud       # on
+./start.sh --no-metal-hud    # off, even if .env or the shell asked for it
+```
+
+`REVIVALSIDE_METAL_HUD=1` in `.env` turns it on for the Finder launcher too, and
+a hand-exported `MTL_HUD_ENABLED` is honoured when neither is set. Every other
+`MTL_HUD_*` knob (alignment, scale, opacity) is inherited untouched.
+
+**`launchctl setenv MTL_HUD_ENABLED 1` fails for two independent reasons**, and
+the second is the one that matters:
+
+1. `launchctl setenv` only seeds processes launchd itself starts. `start.sh`
+   already has its environment by then, and the client is spawned from the
+   launcher backend, not from launchd.
+2. **The bottle overrides it.** `cxbottle.conf` for the Steam bottle carries
+   `"MTL_HUD_ENABLED" = "0"`, and `CXBottle::set_environment` applies the
+   `[EnvironmentVariables]` section *after* the inherited environment
+   (`CrossOver/bin/wine:653`). Exporting the variable into the launching process
+   is therefore not enough either — the bottle wins.
+
+`cxstart --env` is read last of all (`wine:722`), after both, so it is the one
+handle that beats the bottle. `spawnFrozenClient` now appends
+`--env MTL_HUD_ENABLED=<value>` when the HUD is wanted
+(`frozenClientLaunchArgs`), and omits it otherwise so the bottle's own 0 stands.
+
+Measured directly, which is how the override was found:
+
+```
+$ MTL_HUD_ENABLED=1 cxstart --bottle Steam -- cmd /c set | grep MTL_HUD
+MTL_HUD_ENABLED=0                    <- inherited value discarded
+
+$ cxstart --bottle Steam --env "MTL_HUD_ENABLED=1" -- cmd /c set | grep MTL_HUD
+MTL_HUD_ENABLED=1                    <- --env wins
+```
+
+The same probe confirms `CX_GRAPHICS_BACKEND=d3dmetal`, so there is a Metal
+backend for the HUD to attach to. `tools/check-revivalside-launcher-backend.js`
+guards both halves — the environment resolution and the `--env` argument — since
+a HUD that silently never appears looks exactly like a HUD that is switched off.
+
+### 13.6 Still open
+
+- **Confirmed in game by feel, not by measurement.** The third option appears on
+  Options → Graphics and selecting it is perceptibly smoother; nothing has
+  actually counted the frames yet, which is what §13.5 is for. On the tooling
+  side, patch / retune / re-run / `--restore` were all exercised against a
+  scratch copy of the stock DLL and the frozen client's routing audit passes.
+- The Metal HUD override is verified as far as the wine process environment
+  (`cmd /c set` reports `MTL_HUD_ENABLED=1`). **Whether the overlay actually
+  draws over a D3DMetal game window has not been seen yet.**

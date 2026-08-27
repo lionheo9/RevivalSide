@@ -7,9 +7,11 @@ const path = require('path');
 const {
   FROZEN_CLIENT_PATCH_REQUIREMENTS,
   applyClientSettings,
+  applyMetalHudEnvironment,
   buildListenerEnvironment,
   createListenerReadinessGate,
   estimateModSideRequiredBytes,
+  frozenClientLaunchArgs,
   isTailscaleIpv4,
   normalizeExistingManagedDir,
   normalizeTailscaleGuestAddress,
@@ -27,6 +29,55 @@ const {
   getLoginBackgroundCatalog,
   resolveLoginBackgroundItem,
 } = require('../modules/login-background');
+
+// The Metal HUD is decided when the client process is created and can never be
+// turned on afterwards, so the one thing worth guarding is that the launch
+// environment ends up carrying MTL_HUD_ENABLED - and that asking for it off
+// really removes it rather than leaving an inherited one behind.
+function checkMetalHudEnvironment() {
+  if (process.platform !== 'darwin') return;
+  const previous = process.env.REVIVALSIDE_METAL_HUD;
+  try {
+    for (const [requested, expected] of [['1', '1'], ['on', '1'], ['true', '1']]) {
+      const environment = {};
+      process.env.REVIVALSIDE_METAL_HUD = requested;
+      assert.strictEqual(applyMetalHudEnvironment(environment), true, `${requested} should enable the HUD`);
+      assert.strictEqual(environment.MTL_HUD_ENABLED, expected);
+    }
+
+    // An explicit off has to beat an inherited MTL_HUD_ENABLED.
+    const off = { MTL_HUD_ENABLED: '1' };
+    process.env.REVIVALSIDE_METAL_HUD = '0';
+    assert.strictEqual(applyMetalHudEnvironment(off), false);
+    assert.ok(!('MTL_HUD_ENABLED' in off), 'an explicit off must remove the inherited variable');
+
+    // Unset defers to whatever the shell already exported.
+    delete process.env.REVIVALSIDE_METAL_HUD;
+    const inherited = { MTL_HUD_ENABLED: '1' };
+    assert.strictEqual(applyMetalHudEnvironment(inherited), true);
+    assert.strictEqual(inherited.MTL_HUD_ENABLED, '1');
+    const untouched = {};
+    assert.strictEqual(applyMetalHudEnvironment(untouched), false);
+    assert.ok(!('MTL_HUD_ENABLED' in untouched));
+
+    // The bottle pins MTL_HUD_ENABLED = 0 and bottle variables beat the
+    // inherited environment, so the launch has to carry cxstart's own --env or
+    // the HUD silently never appears.
+    const on = frozenClientLaunchArgs('Steam', '/frozen', '/frozen/CounterSide.exe', { MTL_HUD_ENABLED: '1' });
+    assert.deepStrictEqual(on, ['--bottle', 'Steam', '--workdir', '/frozen', '--env', 'MTL_HUD_ENABLED=1', '/frozen/CounterSide.exe']);
+    assert.deepStrictEqual(
+      frozenClientLaunchArgs('Steam', '/frozen', '/frozen/CounterSide.exe', {}),
+      ['--bottle', 'Steam', '--workdir', '/frozen', '/frozen/CounterSide.exe'],
+      'no HUD means no --env, so the bottle default stands');
+    // --env is split with shellwords, so a value that could re-split is dropped.
+    assert.deepStrictEqual(
+      frozenClientLaunchArgs('Steam', '/frozen', '/frozen/CounterSide.exe', { MTL_HUD_ENABLED: '1 EVIL=1' }),
+      ['--bottle', 'Steam', '--workdir', '/frozen', '/frozen/CounterSide.exe']);
+  } finally {
+    if (previous === undefined) delete process.env.REVIVALSIDE_METAL_HUD;
+    else process.env.REVIVALSIDE_METAL_HUD = previous;
+  }
+}
 
 function checkGameRootAssetbundlesDiscovery() {
   const gameRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'revivalside-launcher-'));
@@ -262,6 +313,7 @@ async function main() {
     RelayTlsCertificatePath: 'missing', RelayTlsPrivateKeyPath: 'missing', RelayInstallPath: '/opt/revivalside-relay',
     PrivatePvpRelaySecret: 'a'.repeat(43),
   }), /fingerprint/);
+  checkMetalHudEnvironment();
   checkGameRootAssetbundlesDiscovery();
   checkMissingClientMigration();
   checkFrozenGameplayCacheSource();

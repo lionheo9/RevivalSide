@@ -15,7 +15,8 @@ echo "  $(pwd)"
 echo "=============================================="
 echo
 
-./start.sh
+# Forwards options, so `./launcher.command --metal-hud` works from a terminal too.
+./start.sh "$@"
 status=$?
 
 echo

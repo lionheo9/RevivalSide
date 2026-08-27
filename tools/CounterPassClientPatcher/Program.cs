@@ -114,6 +114,7 @@ if (options.ApplyEpisodeProgressDifficultyFix && PatchEpisodeProgressDifficultyF
 if (options.ApplyOperatorContractCategoryFix && PatchOperatorContractCategoryFix(module)) patches.Add("operator-contract-category-fix");
 if (options.ApplyFriendlyPvpUiFix && PatchFriendlyPvpUiFix(module)) patches.Add("friendly-pvp-ui-fix");
 if (options.OperationSkipMaxCount > 0 && PatchOperationSkipMaxCount(module, options.OperationSkipMaxCount)) patches.Add($"operation-skip-max-count={options.OperationSkipMaxCount}");
+if (options.GameFrameLimitMax > 0 && PatchGameFrameLimit(module, options.GameFrameLimitMax)) patches.Add($"game-frame-limit-max={options.GameFrameLimitMax}");
 if (options.ApplySteamLocalLogin && PatchSteamLocalLogin(module)) patches.Add("steam-local-login");
 if (options.ApplyFrozenOfficialUpdateBypass && PatchFrozenOfficialUpdateBypass(module, options.FrozenServerInfoUrl)) patches.Add("frozen-official-update-bypass");
 var changed = patches.Count > 0;
@@ -194,6 +195,7 @@ static int PrintStatus(string assemblyPath, string backupPath)
     Console.WriteLine($"[counter-pass-patch] episode-progress-difficulty-fix={HasEpisodeProgressDifficultyFix(module)}");
     Console.WriteLine($"[counter-pass-patch] operator-contract-category-fix={HasOperatorContractCategoryFix(module)}");
     Console.WriteLine($"[counter-pass-patch] friendly-pvp-ui-fix={HasFriendlyPvpUiFix(module)}");
+    Console.WriteLine($"[counter-pass-patch] game-frame-limit-max={ReadGameFrameLimitCeiling(module)}");
     Console.WriteLine($"[counter-pass-patch] steam-local-login={HasSteamLocalLoginPatch(module)}");
     Console.WriteLine($"[counter-pass-patch] steam-standalone={HasSteamStandalonePatch(module)}");
     Console.WriteLine($"[counter-pass-patch] steam-runtime-isolated={HasSteamRuntimeIsolationPatch(module)}");
@@ -592,6 +594,244 @@ static void ExpandShortBranches(MethodBody body)
         if (expanded.HasValue) instruction.OpCode = expanded.Value;
     }
 }
+
+// The client's frame ceiling is a two-value enum -
+//     NKCGameOptionDataSt.GraphicOptionGameFrameLimit { Thirty = 0, Sixty = 1 }
+// - and NKCGameOptionData.GetFrameLimit() turns it into the 30 or 60 handed to
+// Application.targetFrameRate. Adding a third value only changes presentation:
+// game time is not frame-dependent on either side of the wire.
+//   - The authoritative simulation runs on a fixed 1/30 accumulator.
+//     NKCLocalServerManager.Update banks Time.deltaTime and calls
+//     NKMGameServerHost.Update(1/30) once per whole step; RevivalSide's own host
+//     uses the same constant (ManagedFrameDelta in ManagedCombatBridge.cs).
+//   - The client's copy is delta-scaled off Time.deltaTime, and it applies
+//     server syncs by game time (NKCGameClient.SyncGameTimer compares
+//     m_GameTime against the packet's), never by frame count.
+// The two hardcoded 1/60 constants left in NKCGameClient cap how much a single
+// frame may add to the "no packet received" watchdogs, so a shorter frame than
+// 1/60 banks its real delta and the watchdogs keep wall-clock time exactly as
+// they do at 60.
+static bool PatchGameFrameLimit(ModuleDefinition module, int frameRate)
+{
+    var optionData = FindTypeDefinition(module, "NKC.NKCGameOptionData");
+    if (optionData == null) return false;
+    if (HasGameFrameLimitPatch(module, frameRate)) return false;
+
+    var changed = RewriteGetFrameLimit(module, optionData, frameRate);
+    changed |= ExtendGameFrameLimitButton(module, frameRate);
+    changed |= RelaxSpineHalfUpdateFrameCheck(optionData);
+    return changed;
+}
+
+static bool HasGameFrameLimitPatch(ModuleDefinition module, int frameRate)
+{
+    var optionData = FindTypeDefinition(module, "NKC.NKCGameOptionData");
+    var graphic = FindTypeDefinition(module, "NKC.UI.Option.NKCUIGameOptionGraphic");
+    if (optionData == null || graphic == null) return false;
+    var getFrameLimit = optionData.Methods.FirstOrDefault(method => method.Name == "GetFrameLimit" && method.HasBody);
+    if (getFrameLimit == null) return false;
+    // The stock body loads 30 and 60 in short form, so a long-form ldc.i4 can
+    // only be a ceiling this patch wrote.
+    var raised = getFrameLimit.Body.Instructions.Any(instruction =>
+        instruction.OpCode == OpCodes.Ldc_I4 && instruction.Operand is int value && value == frameRate);
+    var labelled = graphic.Methods.Any(method => method.HasBody && method.Body.Instructions.Any(instruction =>
+        instruction.OpCode == OpCodes.Ldstr && Equals(instruction.Operand, GameFrameLimitLabel(frameRate))));
+    return raised && labelled;
+}
+
+static int ReadGameFrameLimitCeiling(ModuleDefinition module)
+{
+    var optionData = FindTypeDefinition(module, "NKC.NKCGameOptionData");
+    var getFrameLimit = optionData?.Methods.FirstOrDefault(method => method.Name == "GetFrameLimit" && method.HasBody);
+    if (getFrameLimit == null) return 0;
+    return getFrameLimit.Body.Instructions
+        .Where(instruction => instruction.OpCode == OpCodes.Ldc_I4 && instruction.Operand is int)
+        .Select(instruction => (int)instruction.Operand)
+        .DefaultIfEmpty(60)
+        .Max();
+}
+
+static string GameFrameLimitLabel(int frameRate) => $"{frameRate} FPS";
+
+// Rewritten whole rather than edited, so re-running with a different ceiling
+// retunes it instead of stacking onto the previous shape.
+static bool RewriteGetFrameLimit(ModuleDefinition module, TypeDefinition optionData, int frameRate)
+{
+    var getFrameLimit = optionData.Methods.FirstOrDefault(method => method.Name == "GetFrameLimit" && method.Parameters.Count == 0)
+        ?? throw new InvalidOperationException("NKCGameOptionData.GetFrameLimit was not found.");
+    var getter = optionData.Methods.FirstOrDefault(method => method.Name == "get_GameFrameLimit" && method.Parameters.Count == 0)
+        ?? throw new InvalidOperationException("NKCGameOptionData.get_GameFrameLimit was not found.");
+
+    var body = getFrameLimit.Body;
+    body.Instructions.Clear();
+    body.ExceptionHandlers.Clear();
+    body.Variables.Clear();
+    var stored = new VariableDefinition(module.TypeSystem.Int32);
+    body.Variables.Add(stored);
+    body.InitLocals = true;
+
+    var il = body.GetILProcessor();
+    var sixty = il.Create(OpCodes.Ldc_I4_S, (sbyte)60);
+    var raised = il.Create(OpCodes.Ldc_I4, frameRate);
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Call, getter));
+    il.Append(il.Create(OpCodes.Stloc, stored));
+    il.Append(il.Create(OpCodes.Ldloc, stored));
+    il.Append(il.Create(OpCodes.Ldc_I4_1));
+    il.Append(il.Create(OpCodes.Bgt, raised));
+    il.Append(il.Create(OpCodes.Ldloc, stored));
+    il.Append(il.Create(OpCodes.Brtrue, sixty));
+    il.Append(il.Create(OpCodes.Ldc_I4_S, (sbyte)30));
+    il.Append(il.Create(OpCodes.Ret));
+    il.Append(sixty);
+    il.Append(il.Create(OpCodes.Ret));
+    il.Append(raised);
+    il.Append(il.Create(OpCodes.Ret));
+    return true;
+}
+
+// NKCUIGameOptionMultiStateButton cycles min..max and indexes its label array
+// with the current value, so the array and the ceiling have to move together.
+static bool ExtendGameFrameLimitButton(ModuleDefinition module, int frameRate)
+{
+    var graphic = FindTypeDefinition(module, "NKC.UI.Option.NKCUIGameOptionGraphic")
+        ?? throw new InvalidOperationException("NKCUIGameOptionGraphic was not found.");
+    var init = graphic.Methods.FirstOrDefault(method => method.HasBody && method.Body.Instructions.Any(IsFrameLimitLabelStore))
+        ?? throw new InvalidOperationException("The frame-limit label array assignment was not found.");
+
+    var changed = AddGameFrameLimitLabel(init, GameFrameLimitLabel(frameRate));
+    changed |= RaiseGameFrameLimitButtonMax(init);
+    // Four inserted instructions push everything after them further away, and
+    // this project does not carry Mono.Cecil.Rocks to relax short branches
+    // automatically - widen them all instead.
+    if (changed) ExpandShortBranches(init.Body);
+    return changed;
+}
+
+static bool IsFrameLimitLabelStore(Instruction instruction)
+{
+    return instruction.OpCode == OpCodes.Stfld
+        && instruction.Operand is FieldReference field
+        && field.Name == "GRAPHIC_GAME_FRAME_LIMIT_STRINGS";
+}
+
+static bool AddGameFrameLimitLabel(MethodDefinition init, string label)
+{
+    var store = init.Body.Instructions.First(IsFrameLimitLabelStore);
+    var create = store.Previous;
+    while (create != null && create.OpCode != OpCodes.Newarr) create = create.Previous;
+    var length = create?.Previous;
+    if (create == null || length == null)
+    {
+        throw new InvalidOperationException("The frame-limit label array literal could not be read.");
+    }
+
+    // A slot this patch already added; only its text can still be stale.
+    var existing = InstructionsBetween(create, store).FirstOrDefault(instruction =>
+        instruction.OpCode == OpCodes.Ldstr
+        && instruction.Previous?.OpCode == OpCodes.Ldc_I4_2
+        && instruction.Next?.OpCode == OpCodes.Stelem_Ref);
+    if (existing != null)
+    {
+        if (Equals(existing.Operand, label)) return false;
+        existing.Operand = label;
+        return true;
+    }
+
+    if (!IsLoadConstant(length, 2))
+    {
+        throw new InvalidOperationException("The frame-limit label array was not the stock pair.");
+    }
+
+    length.OpCode = OpCodes.Ldc_I4_3;
+    length.Operand = null;
+    var il = init.Body.GetILProcessor();
+    il.InsertBefore(store, il.Create(OpCodes.Dup));
+    il.InsertBefore(store, il.Create(OpCodes.Ldc_I4_2));
+    il.InsertBefore(store, il.Create(OpCodes.Ldstr, label));
+    il.InsertBefore(store, il.Create(OpCodes.Stelem_Ref));
+    return true;
+}
+
+static bool RaiseGameFrameLimitButtonMax(MethodDefinition init)
+{
+    var load = init.Body.Instructions.FirstOrDefault(instruction =>
+        instruction.OpCode == OpCodes.Ldfld
+        && instruction.Operand is FieldReference field
+        && field.Name == "m_NKM_UI_GAME_OPTION_GRAPHIC_SLOT5_BUTTON")
+        ?? throw new InvalidOperationException("The frame-limit option button was not found.");
+    var min = load.Next;
+    var max = min?.Next;
+    if (min == null || max == null || !IsLoadConstant(min, 0))
+    {
+        throw new InvalidOperationException("The frame-limit option button was not initialised in the expected shape.");
+    }
+    if (IsLoadConstant(max, 2)) return false;
+    if (!IsLoadConstant(max, 1))
+    {
+        throw new InvalidOperationException("The frame-limit option button ceiling was not the stock Sixty.");
+    }
+    max.OpCode = OpCodes.Ldc_I4_2;
+    max.Operand = null;
+    return true;
+}
+
+// SetSpineHalfUpdate and ApplyToGame both gate Spine's half-rate update on
+// "frame limit == Sixty", while NKCAnimSpine.Update asks the opposite question
+// ("!= Thirty"). Match NKCAnimSpine, so a raised ceiling keeps the half-rate
+// path that Normal animation quality is asking for instead of quietly
+// promoting every UI skeleton to a full-rate update.
+static bool RelaxSpineHalfUpdateFrameCheck(TypeDefinition optionData)
+{
+    var changed = false;
+    foreach (var method in optionData.Methods.Where(method => method.HasBody))
+    {
+        foreach (var instruction in method.Body.Instructions.ToArray())
+        {
+            if (instruction.OpCode != OpCodes.Ldfld) continue;
+            if (instruction.Operand is not FieldReference field || field.Name != "m_GameFrameLimit") continue;
+            var constant = instruction.Next;
+            var branch = constant?.Next;
+            if (constant == null || branch == null) continue;
+            if (!IsLoadConstant(constant, 1)) continue;
+            if (branch.OpCode != OpCodes.Bne_Un && branch.OpCode != OpCodes.Bne_Un_S) continue;
+            constant.OpCode = OpCodes.Ldc_I4_0;
+            constant.Operand = null;
+            // Same encoded size in both forms, so no offsets move.
+            branch.OpCode = branch.OpCode == OpCodes.Bne_Un_S ? OpCodes.Beq_S : OpCodes.Beq;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+static IEnumerable<Instruction> InstructionsBetween(Instruction from, Instruction to)
+{
+    for (var instruction = from.Next; instruction != null && instruction != to; instruction = instruction.Next)
+    {
+        yield return instruction;
+    }
+}
+
+static bool IsLoadConstant(Instruction instruction, int value)
+{
+    if (instruction.OpCode == OpCodes.Ldc_I4) return instruction.Operand is int loaded && loaded == value;
+    if (instruction.OpCode == OpCodes.Ldc_I4_S) return instruction.Operand is sbyte loaded && loaded == value;
+    return instruction.OpCode.Code switch
+    {
+        Code.Ldc_I4_0 => value == 0,
+        Code.Ldc_I4_1 => value == 1,
+        Code.Ldc_I4_2 => value == 2,
+        Code.Ldc_I4_3 => value == 3,
+        Code.Ldc_I4_4 => value == 4,
+        Code.Ldc_I4_5 => value == 5,
+        Code.Ldc_I4_6 => value == 6,
+        Code.Ldc_I4_7 => value == 7,
+        Code.Ldc_I4_8 => value == 8,
+        _ => false,
+    };
+}
+
 
 static bool PatchFriendlyPvpUiFix(ModuleDefinition module)
 {
@@ -3960,6 +4200,7 @@ sealed record PatchOptions(
     bool ApplyOperatorContractCategoryFix,
     bool ApplyFriendlyPvpUiFix,
     int OperationSkipMaxCount,
+    int GameFrameLimitMax,
     bool ApplySteamLocalLogin,
     bool ApplyFrozenOfficialUpdateBypass,
     string FrozenServerInfoUrl)
@@ -4007,6 +4248,9 @@ sealed record PatchOptions(
             OperationSkipMaxCount: ParseOperationSkipMaxCount(
                 ReadArgValue(args, "--operation-skip-max-count")
                 ?? Environment.GetEnvironmentVariable("CS_OPERATION_SKIP_MAX_COUNT")),
+            GameFrameLimitMax: ParseGameFrameLimitMax(
+                ReadArgValue(args, "--game-frame-limit-max")
+                ?? Environment.GetEnvironmentVariable("CS_GAME_FRAME_LIMIT_MAX")),
             ApplySteamLocalLogin: (envSteamLocalLoginEnabled == true || HasArg(args, "--include-steam-local-login"))
                 && !HasArg(args, "--no-steam-local-login"),
             ApplyFrozenOfficialUpdateBypass: (envFrozenOfficialUpdateBypassEnabled == true || HasArg(args, "--include-frozen-official-update-bypass"))
@@ -4065,6 +4309,17 @@ sealed record PatchOptions(
         if (!int.TryParse(value.Trim(), out var parsed)) return 9999;
         if (parsed <= 0) return 0;
         return Math.Min(parsed, 999999);
+    }
+
+    // 0 disables the patch and leaves the client's stock 30/60 pair in place.
+    // Anything at or below 60 is already one of the stock states, so the third
+    // option would be a duplicate rather than a new ceiling.
+    private static int ParseGameFrameLimitMax(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return 120;
+        if (!int.TryParse(value.Trim(), out var parsed)) return 120;
+        if (parsed <= 0) return 0;
+        return Math.Clamp(parsed, 61, 1000);
     }
 
     private static bool? ReadEnvFlag(params string[] keys)

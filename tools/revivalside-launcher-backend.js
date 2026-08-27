@@ -1312,6 +1312,47 @@ async function freezeClient() {
   return { frozenRoot: targetRoot, managedDir: managed, fileCount: copied, byteCount: bytes, quarantined };
 }
 
+function parseEnvFlag(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  return null;
+}
+
+// Apple's Metal HUD is drawn by the driver, not by the game: Metal reads
+// MTL_HUD_ENABLED once as the process comes up, so nothing inside the client can
+// toggle it. It has to be decided here, at launch.
+//
+// REVIVALSIDE_METAL_HUD decides; a hand-exported MTL_HUD_ENABLED is honoured
+// when it does not. Every other MTL_HUD_* knob (alignment, scale, opacity) is
+// inherited untouched - only MTL_HUD_ENABLED needs the treatment in
+// frozenClientLaunchArgs below.
+function applyMetalHudEnvironment(environment) {
+  if (process.platform !== 'darwin') return false;
+  const requested = parseEnvFlag(process.env.REVIVALSIDE_METAL_HUD);
+  if (requested === null) return parseEnvFlag(environment.MTL_HUD_ENABLED) === true;
+  if (requested) environment.MTL_HUD_ENABLED = '1';
+  else delete environment.MTL_HUD_ENABLED;
+  return requested;
+}
+
+// The Steam bottle's own cxbottle.conf pins "MTL_HUD_ENABLED" = "0", and
+// CXBottle::set_environment applies bottle variables *after* the inherited
+// environment - which is exactly why `launchctl setenv MTL_HUD_ENABLED 1` never
+// reaches the game, and why putting it in this process's environment is not
+// enough either. cxstart reads --env last of all (wine:722, after the bottle
+// section at wine:653), so it is the one handle that beats the bottle.
+function frozenClientLaunchArgs(bottle, frozenRoot, executable, environment) {
+  const args = ['--bottle', bottle, '--workdir', frozenRoot];
+  const hud = String(environment.MTL_HUD_ENABLED ?? '');
+  // cxstart splits --env with shellwords, so only pass a value that cannot be
+  // re-split into something else.
+  if (/^[A-Za-z0-9_.-]+$/.test(hud)) args.push('--env', `MTL_HUD_ENABLED=${hud}`);
+  args.push(executable);
+  return args;
+}
+
 // macOS: the frozen client is still a Windows binary, so it has to go through
 // CrossOver. Override with REVIVALSIDE_CX_BOTTLE / REVIVALSIDE_CXSTART if needed.
 function spawnFrozenClient(executable, frozenRoot, environment) {
@@ -1324,7 +1365,7 @@ function spawnFrozenClient(executable, frozenRoot, environment) {
   const cxstart = process.env.REVIVALSIDE_CXSTART || '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/cxstart';
   if (!fs.existsSync(cxstart)) throw new Error(`CrossOver cxstart was not found: ${cxstart}`);
   const bottle = process.env.REVIVALSIDE_CX_BOTTLE || 'Steam';
-  const child = childProcess.spawn(cxstart, ['--bottle', bottle, '--workdir', frozenRoot, executable], { cwd: frozenRoot, env: environment, detached: true, stdio: 'ignore' });
+  const child = childProcess.spawn(cxstart, frozenClientLaunchArgs(bottle, frozenRoot, executable, environment), { cwd: frozenRoot, env: environment, detached: true, stdio: 'ignore' });
   child.unref();
   return child;
 }
@@ -1350,8 +1391,9 @@ async function launchClient({ clientPatchVerified = false } = {}) {
   } else {
     for (const key of ['CS_MOD_TABLES_DIR', 'CS_MOD_STRINGS_DIR', 'CS_MOD_ASSET_BUNDLES_DIR']) delete environment[key];
   }
+  const metalHud = applyMetalHudEnvironment(environment);
   const child = spawnFrozenClient(executable, frozenRoot, environment);
-  log(`Launched Steam-isolated frozen CounterSide (${quarantined} files newly quarantined).`);
+  log(`Launched Steam-isolated frozen CounterSide (${quarantined} files newly quarantined${metalHud ? ', Metal HUD on' : ''}).`);
   return { executable, pid: child.pid };
 }
 
@@ -2140,9 +2182,11 @@ if (require.main === module) {
 module.exports = {
   FROZEN_CLIENT_PATCH_REQUIREMENTS,
   applyClientSettings,
+  applyMetalHudEnvironment,
   buildListenerEnvironment,
   createListenerReadinessGate,
   estimateModSideRequiredBytes,
+  frozenClientLaunchArgs,
   isTailscaleIpv4,
   normalizeExistingManagedDir,
   normalizeTailscaleGuestAddress,
