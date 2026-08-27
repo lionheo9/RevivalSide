@@ -113,6 +113,10 @@ if (options.ApplyGearInventoryStateRepair && PatchGearInventoryStateRepair(modul
 if (options.ApplyEpisodeProgressDifficultyFix && PatchEpisodeProgressDifficultyFix(module)) patches.Add("episode-progress-difficulty-fix");
 if (options.ApplyOperatorContractCategoryFix && PatchOperatorContractCategoryFix(module)) patches.Add("operator-contract-category-fix");
 if (options.ApplyFriendlyPvpUiFix && PatchFriendlyPvpUiFix(module)) patches.Add("friendly-pvp-ui-fix");
+if (options.ApplyDeployCutInQueue && PatchDeployCutInQueue(module)) patches.Add("deploy-cutin-queue");
+if (!options.ApplyDeployCutInQueue && RemoveDeployCutInQueue(module)) patches.Add("deploy-cutin-queue-removed");
+if (options.ApplyAutoRespawnWorldStopGuard && PatchAutoRespawnWorldStopGuard(module)) patches.Add("auto-respawn-world-stop-guard");
+if (!options.ApplyAutoRespawnWorldStopGuard && RemoveAutoRespawnWorldStopGuard(module)) patches.Add("auto-respawn-world-stop-guard-removed");
 if (options.OperationSkipMaxCount > 0 && PatchOperationSkipMaxCount(module, options.OperationSkipMaxCount)) patches.Add($"operation-skip-max-count={options.OperationSkipMaxCount}");
 if (options.GameFrameLimitMax > 0 && PatchGameFrameLimit(module, options.GameFrameLimitMax)) patches.Add($"game-frame-limit-max={options.GameFrameLimitMax}");
 if (options.ApplySteamLocalLogin && PatchSteamLocalLogin(module)) patches.Add("steam-local-login");
@@ -195,6 +199,8 @@ static int PrintStatus(string assemblyPath, string backupPath)
     Console.WriteLine($"[counter-pass-patch] episode-progress-difficulty-fix={HasEpisodeProgressDifficultyFix(module)}");
     Console.WriteLine($"[counter-pass-patch] operator-contract-category-fix={HasOperatorContractCategoryFix(module)}");
     Console.WriteLine($"[counter-pass-patch] friendly-pvp-ui-fix={HasFriendlyPvpUiFix(module)}");
+    Console.WriteLine($"[counter-pass-patch] deploy-cutin-queue={HasDeployCutInQueuePatch(module)}");
+    Console.WriteLine($"[counter-pass-patch] auto-respawn-world-stop-guard={HasAutoRespawnWorldStopGuardPatch(module)}");
     Console.WriteLine($"[counter-pass-patch] game-frame-limit-max={ReadGameFrameLimitCeiling(module)}");
     Console.WriteLine($"[counter-pass-patch] steam-local-login={HasSteamLocalLoginPatch(module)}");
     Console.WriteLine($"[counter-pass-patch] steam-standalone={HasSteamStandalonePatch(module)}");
@@ -593,6 +599,656 @@ static void ExpandShortBranches(MethodBody body)
         };
         if (expanded.HasValue) instruction.OpCode = expanded.Value;
     }
+}
+
+// ABANDONED, off by default. This queue was built, verified in IL and run in
+// dive, and it did not fix the overlap either. Two mechanisms have now been
+// ruled out by a real run rather than by argument - the server-side world stop
+// below, and this client-side slot contention - so whatever drives the stall is
+// a third thing, and the next attempt should start by finding it rather than by
+// patching either of these again.
+//
+// What the mechanism below still gets right, and is worth keeping: the cut-in
+// path is client-side end to end, and PlaySkillCutIn really does re-drive one
+// shared slot. That is a genuine defect. It is simply not the one the player is
+// seeing, or not the whole of it.
+//
+// The symptom: awakened deployment cut-ins overlap in dive - one plays a few
+// frames, a second plays in full, then the first plays its leftover.
+//
+// The theory: the cause is NKCGameClient.PlaySkillCutIn, and it is client-side presentation
+// from end to end - NKCUnitClient.StateStart calls it directly and
+// NKMEventSkillCutIn.HostType is Client, so no server world stop is involved.
+// PlaySkillCutIn owns four NKCSkillCutInSide slots, {Left,Right} x {plain,Red},
+// and picks one from bHyper and bRight alone. Two ally deploys land on the same
+// slot, and NKCSkillCutInSide.Play's reuse path re-points that slot's single
+// shared SpriteRenderer and its two Text labels at the newcomer and calls
+// NKCASEffect.ReStart() on the still-running effect. One object, re-driven
+// mid-flight: exactly the reported interleave.
+//
+// So hold the second cut-in instead of letting it seize the slot, and play it
+// when the slot frees. The queue is one deep per side and keeps the newest
+// arrival, which bounds it for units that fire several cut-ins across their own
+// stop windows: such a unit replaces its own pending entry rather than stacking
+// a backlog that would surface minutes later. A pending entry that waits longer
+// than DeployCutInQueueSeconds is dropped rather than played late, so a slot
+// that never reports IsEnd() cannot resurface a stale cut-in.
+//
+// NKCASEffect.IsEnd() is m_bDie, cleared by ReStart() and set once DieCheck sees
+// the animation finish, so it reads true exactly while a slot is idle.
+// m_SkillCutInMID is assigned once and never nulled, which makes it a lazy-init
+// marker rather than a busy flag - hence the IsEnd() test rather than a null
+// test.
+//
+// The hook is a fixed prologue that returns early when the call queued the
+// cut-in, so the stock body is left byte-for-byte intact and removal is just the
+// prologue plus the injected members.
+static float DeployCutInQueueSeconds() => 3f;
+
+static bool PatchDeployCutInQueue(ModuleDefinition module)
+{
+    if (HasDeployCutInQueuePatch(module)) return false;
+
+    var side = FindTypeDefinition(module, "NKC.NKCSkillCutInSide")
+        ?? throw new InvalidOperationException("NKC.NKCSkillCutInSide was not found.");
+    var client = FindTypeDefinition(module, "NKC.NKCGameClient")
+        ?? throw new InvalidOperationException("NKC.NKCGameClient was not found.");
+    var play = side.Methods.FirstOrDefault(method => method.Name == "Play" && method.Parameters.Count == 4)
+        ?? throw new InvalidOperationException("NKCSkillCutInSide.Play(NKCEffectManager, Sprite, string, string) was not found.");
+    var stop = side.Methods.FirstOrDefault(method => method.Name == "Stop" && method.Parameters.Count == 0)
+        ?? throw new InvalidOperationException("NKCSkillCutInSide.Stop() was not found.");
+    var playSkillCutIn = FindPlaySkillCutInMethod(client)
+        ?? throw new InvalidOperationException("NKCGameClient.PlaySkillCutIn was not found.");
+    var updateInner = client.Methods.FirstOrDefault(method =>
+        method.Name == "UpdateInner" && method.HasBody && method.Parameters.Count == 1
+        && method.Parameters[0].ParameterType.MetadataType == MetadataType.Single)
+        ?? throw new InvalidOperationException("NKCGameClient.UpdateInner(float) was not found.");
+
+    var effectManagerType = play.Parameters[0].ParameterType;
+    var spriteType = play.Parameters[1].ParameterType;
+
+    BuildCutInSideQueueMembers(module, side, play, effectManagerType, spriteType);
+    var queueCutIn = BuildClientQueueSkillCutIn(module, client, side, spriteType);
+    var flushCutIns = BuildClientFlushSkillCutIns(module, client, side, stop, effectManagerType);
+
+    // Prologue: when the helper says it queued the cut-in, return before the
+    // stock body ever reaches the slot.
+    var playIl = playSkillCutIn.Body.GetILProcessor();
+    var resume = playSkillCutIn.Body.Instructions[0];
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ldarg_0));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ldarg, playSkillCutIn.Parameters[1]));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ldarg, playSkillCutIn.Parameters[2]));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ldarg, playSkillCutIn.Parameters[3]));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ldarg, playSkillCutIn.Parameters[4]));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ldarg, playSkillCutIn.Parameters[5]));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Call, queueCutIn));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Brfalse, resume));
+    playIl.InsertBefore(resume, playIl.Create(OpCodes.Ret));
+    ExpandShortBranches(playSkillCutIn.Body);
+
+    // Drain from the client's own per-frame update, which already carries the
+    // frame delta the timeout is measured in.
+    var updateIl = updateInner.Body.GetILProcessor();
+    var updateResume = updateInner.Body.Instructions[0];
+    updateIl.InsertBefore(updateResume, updateIl.Create(OpCodes.Ldarg_0));
+    updateIl.InsertBefore(updateResume, updateIl.Create(OpCodes.Ldarg, updateInner.Parameters[0]));
+    updateIl.InsertBefore(updateResume, updateIl.Create(OpCodes.Call, flushCutIns));
+    ExpandShortBranches(updateInner.Body);
+    return true;
+}
+
+static MethodDefinition? FindPlaySkillCutInMethod(TypeDefinition client)
+{
+    return client.Methods.FirstOrDefault(method =>
+        method.Name == "PlaySkillCutIn"
+        && method.HasBody
+        && method.Parameters.Count == 6
+        && method.Parameters[1].ParameterType.MetadataType == MetadataType.Boolean
+        && method.Parameters[2].ParameterType.MetadataType == MetadataType.Boolean);
+}
+
+static string[] DeployCutInSideFieldNames() => new[]
+{
+    "m_RevivalSidePendingFace",
+    "m_RevivalSidePendingUnitName",
+    "m_RevivalSidePendingSkillName",
+    "m_RevivalSidePendingWait",
+};
+
+static string[] DeployCutInInjectedMethodNames() => new[]
+{
+    "RevivalSideIsBusy",
+    "RevivalSideQueue",
+    "RevivalSideClearPending",
+    "RevivalSideFlushPending",
+    "RevivalSideQueueSkillCutIn",
+    "RevivalSideFlushSkillCutIns",
+    "RevivalSideFlushSkillCutInSide",
+};
+
+// The pending slot is runtime-only state on a type Unity also deserializes, so
+// the fields are marked not-serialized rather than left to widen its layout.
+static void BuildCutInSideQueueMembers(
+    ModuleDefinition module,
+    TypeDefinition side,
+    MethodDefinition play,
+    TypeReference effectManagerType,
+    TypeReference spriteType)
+{
+    var stringType = module.TypeSystem.String;
+    var singleType = module.TypeSystem.Single;
+    const FieldAttributes pending = FieldAttributes.Public | FieldAttributes.NotSerialized;
+    var faceField = new FieldDefinition("m_RevivalSidePendingFace", pending, spriteType);
+    var unitNameField = new FieldDefinition("m_RevivalSidePendingUnitName", pending, stringType);
+    var skillNameField = new FieldDefinition("m_RevivalSidePendingSkillName", pending, stringType);
+    var waitField = new FieldDefinition("m_RevivalSidePendingWait", pending, singleType);
+    side.Fields.Add(faceField);
+    side.Fields.Add(unitNameField);
+    side.Fields.Add(skillNameField);
+    side.Fields.Add(waitField);
+
+    var midField = side.Fields.First(field => field.Name == "m_SkillCutInMID");
+    var isEnd = midField.FieldType.Resolve().Methods.First(method => method.Name == "IsEnd" && method.Parameters.Count == 0);
+
+    // bool RevivalSideIsBusy() => m_SkillCutInMID != null && !m_SkillCutInMID.IsEnd();
+    var isBusy = new MethodDefinition("RevivalSideIsBusy", MethodAttributes.Public | MethodAttributes.HideBySig, module.TypeSystem.Boolean);
+    side.Methods.Add(isBusy);
+    var busyIl = isBusy.Body.GetILProcessor();
+    var notBusy = busyIl.Create(OpCodes.Ldc_I4_0);
+    busyIl.Append(busyIl.Create(OpCodes.Ldarg_0));
+    busyIl.Append(busyIl.Create(OpCodes.Ldfld, midField));
+    busyIl.Append(busyIl.Create(OpCodes.Brfalse, notBusy));
+    busyIl.Append(busyIl.Create(OpCodes.Ldarg_0));
+    busyIl.Append(busyIl.Create(OpCodes.Ldfld, midField));
+    busyIl.Append(busyIl.Create(OpCodes.Callvirt, module.ImportReference(isEnd)));
+    busyIl.Append(busyIl.Create(OpCodes.Ldc_I4_0));
+    busyIl.Append(busyIl.Create(OpCodes.Ceq));
+    busyIl.Append(busyIl.Create(OpCodes.Ret));
+    busyIl.Append(notBusy);
+    busyIl.Append(busyIl.Create(OpCodes.Ret));
+
+    // void RevivalSideClearPending()
+    var clear = new MethodDefinition("RevivalSideClearPending", MethodAttributes.Public | MethodAttributes.HideBySig, module.TypeSystem.Void);
+    side.Methods.Add(clear);
+    var clearIl = clear.Body.GetILProcessor();
+    AppendClearPending(clearIl, waitField, faceField, unitNameField, skillNameField);
+    clearIl.Append(clearIl.Create(OpCodes.Ret));
+
+    // void RevivalSideQueue(Sprite, string, string, float) - keeps the newest.
+    var queue = new MethodDefinition("RevivalSideQueue", MethodAttributes.Public | MethodAttributes.HideBySig, module.TypeSystem.Void);
+    queue.Parameters.Add(new ParameterDefinition("faceSprite", ParameterAttributes.None, spriteType));
+    queue.Parameters.Add(new ParameterDefinition("unitName", ParameterAttributes.None, stringType));
+    queue.Parameters.Add(new ParameterDefinition("skillName", ParameterAttributes.None, stringType));
+    queue.Parameters.Add(new ParameterDefinition("wait", ParameterAttributes.None, singleType));
+    side.Methods.Add(queue);
+    var queueIl = queue.Body.GetILProcessor();
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_0));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_1));
+    queueIl.Append(queueIl.Create(OpCodes.Stfld, faceField));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_0));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_2));
+    queueIl.Append(queueIl.Create(OpCodes.Stfld, unitNameField));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_0));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_3));
+    queueIl.Append(queueIl.Create(OpCodes.Stfld, skillNameField));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg_0));
+    queueIl.Append(queueIl.Create(OpCodes.Ldarg, queue.Parameters[3]));
+    queueIl.Append(queueIl.Create(OpCodes.Stfld, waitField));
+    queueIl.Append(queueIl.Create(OpCodes.Ret));
+
+    // void RevivalSideFlushPending(NKCEffectManager, NKCSkillCutInSide other, float deltaTime)
+    var flush = new MethodDefinition("RevivalSideFlushPending", MethodAttributes.Public | MethodAttributes.HideBySig, module.TypeSystem.Void);
+    flush.Parameters.Add(new ParameterDefinition("effectManager", ParameterAttributes.None, effectManagerType));
+    flush.Parameters.Add(new ParameterDefinition("other", ParameterAttributes.None, side));
+    flush.Parameters.Add(new ParameterDefinition("deltaTime", ParameterAttributes.None, singleType));
+    side.Methods.Add(flush);
+    var faceLocal = new VariableDefinition(spriteType);
+    var unitNameLocal = new VariableDefinition(stringType);
+    var skillNameLocal = new VariableDefinition(stringType);
+    flush.Body.Variables.Add(faceLocal);
+    flush.Body.Variables.Add(unitNameLocal);
+    flush.Body.Variables.Add(skillNameLocal);
+    flush.Body.InitLocals = true;
+
+    var flushIl = flush.Body.GetILProcessor();
+    var done = flushIl.Create(OpCodes.Ret);
+    var stillBusy = flushIl.Create(OpCodes.Ldarg_0);
+    var playNow = flushIl.Create(OpCodes.Ldarg_0);
+
+    // Nothing pending? m_RevivalSidePendingWait is the flag as well as the clock.
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_0));
+    flushIl.Append(flushIl.Create(OpCodes.Ldfld, waitField));
+    flushIl.Append(flushIl.Create(OpCodes.Ldc_R4, 0f));
+    flushIl.Append(flushIl.Create(OpCodes.Ble_Un, done));
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_0));
+    flushIl.Append(flushIl.Create(OpCodes.Call, isBusy));
+    flushIl.Append(flushIl.Create(OpCodes.Brtrue, stillBusy));
+    flushIl.Append(flushIl.Create(OpCodes.Br, playNow));
+
+    // Still busy: count the wait down and drop the entry once it goes stale.
+    flushIl.Append(stillBusy);
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_0));
+    flushIl.Append(flushIl.Create(OpCodes.Ldfld, waitField));
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg, flush.Parameters[2]));
+    flushIl.Append(flushIl.Create(OpCodes.Sub));
+    flushIl.Append(flushIl.Create(OpCodes.Stfld, waitField));
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_0));
+    flushIl.Append(flushIl.Create(OpCodes.Ldfld, waitField));
+    flushIl.Append(flushIl.Create(OpCodes.Ldc_R4, 0f));
+    flushIl.Append(flushIl.Create(OpCodes.Bgt_Un, done));
+    AppendClearPending(flushIl, waitField, faceField, unitNameField, skillNameField);
+    flushIl.Append(flushIl.Create(OpCodes.Br, done));
+
+    // Slot is free: take the entry, clear it, then play it the way the stock
+    // path would have - stopping the other variant of this side first.
+    flushIl.Append(playNow);
+    flushIl.Append(flushIl.Create(OpCodes.Ldfld, faceField));
+    flushIl.Append(flushIl.Create(OpCodes.Stloc, faceLocal));
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_0));
+    flushIl.Append(flushIl.Create(OpCodes.Ldfld, unitNameField));
+    flushIl.Append(flushIl.Create(OpCodes.Stloc, unitNameLocal));
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_0));
+    flushIl.Append(flushIl.Create(OpCodes.Ldfld, skillNameField));
+    flushIl.Append(flushIl.Create(OpCodes.Stloc, skillNameLocal));
+    AppendClearPending(flushIl, waitField, faceField, unitNameField, skillNameField);
+    var skipStop = flushIl.Create(OpCodes.Ldarg_0);
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_2));
+    flushIl.Append(flushIl.Create(OpCodes.Brfalse, skipStop));
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_2));
+    flushIl.Append(flushIl.Create(OpCodes.Callvirt, play.DeclaringType.Methods.First(method => method.Name == "Stop" && method.Parameters.Count == 0)));
+    flushIl.Append(skipStop);
+    flushIl.Append(flushIl.Create(OpCodes.Ldarg_1));
+    flushIl.Append(flushIl.Create(OpCodes.Ldloc, faceLocal));
+    flushIl.Append(flushIl.Create(OpCodes.Ldloc, unitNameLocal));
+    flushIl.Append(flushIl.Create(OpCodes.Ldloc, skillNameLocal));
+    flushIl.Append(flushIl.Create(OpCodes.Callvirt, play));
+    flushIl.Append(done);
+}
+
+static void AppendClearPending(
+    ILProcessor il,
+    FieldDefinition waitField,
+    FieldDefinition faceField,
+    FieldDefinition unitNameField,
+    FieldDefinition skillNameField)
+{
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Ldc_R4, 0f));
+    il.Append(il.Create(OpCodes.Stfld, waitField));
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Ldnull));
+    il.Append(il.Create(OpCodes.Stfld, faceField));
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Ldnull));
+    il.Append(il.Create(OpCodes.Stfld, unitNameField));
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Ldnull));
+    il.Append(il.Create(OpCodes.Stfld, skillNameField));
+}
+
+// bool RevivalSideQueueSkillCutIn(bool bHyper, bool bRight, Sprite, string, string)
+// Returns true when the cut-in was parked, which is the prologue's signal to
+// skip the stock body. The slot choice mirrors PlaySkillCutIn's own: Red is the
+// hyper pair, and bRight is the ally side.
+static MethodDefinition BuildClientQueueSkillCutIn(
+    ModuleDefinition module,
+    TypeDefinition client,
+    TypeDefinition side,
+    TypeReference spriteType)
+{
+    var stringType = module.TypeSystem.String;
+    var method = new MethodDefinition("RevivalSideQueueSkillCutIn", MethodAttributes.Private | MethodAttributes.HideBySig, module.TypeSystem.Boolean);
+    method.Parameters.Add(new ParameterDefinition("bHyper", ParameterAttributes.None, module.TypeSystem.Boolean));
+    method.Parameters.Add(new ParameterDefinition("bRight", ParameterAttributes.None, module.TypeSystem.Boolean));
+    method.Parameters.Add(new ParameterDefinition("faceSprite", ParameterAttributes.None, spriteType));
+    method.Parameters.Add(new ParameterDefinition("unitName", ParameterAttributes.None, stringType));
+    method.Parameters.Add(new ParameterDefinition("skillName", ParameterAttributes.None, stringType));
+    client.Methods.Add(method);
+
+    var target = new VariableDefinition(side);
+    method.Body.Variables.Add(target);
+    method.Body.InitLocals = true;
+
+    var isBusy = side.Methods.First(item => item.Name == "RevivalSideIsBusy");
+    var clearPending = side.Methods.First(item => item.Name == "RevivalSideClearPending");
+    var queuePending = side.Methods.First(item => item.Name == "RevivalSideQueue");
+
+    var il = method.Body.GetILProcessor();
+    var plain = il.Create(OpCodes.Ldarg_2);
+    var redLeft = il.Create(OpCodes.Ldarg_0);
+    var left = il.Create(OpCodes.Ldarg_0);
+    var chosen = il.Create(OpCodes.Ldloc, target);
+    var notQueued = il.Create(OpCodes.Ldc_I4_0);
+    var park = il.Create(OpCodes.Ldloc, target);
+
+    il.Append(il.Create(OpCodes.Ldarg_1));
+    il.Append(il.Create(OpCodes.Brfalse, plain));
+    il.Append(il.Create(OpCodes.Ldarg_2));
+    il.Append(il.Create(OpCodes.Brfalse, redLeft));
+    AppendLoadCutInSide(il, client, "m_NKCSkillCutInSideRedRight", target, chosen);
+    il.Append(redLeft);
+    il.Append(il.Create(OpCodes.Ldfld, FindCutInSideField(client, "m_NKCSkillCutInSideRedLeft")));
+    il.Append(il.Create(OpCodes.Stloc, target));
+    il.Append(il.Create(OpCodes.Br, chosen));
+    il.Append(plain);
+    il.Append(il.Create(OpCodes.Brfalse, left));
+    AppendLoadCutInSide(il, client, "m_NKCSkillCutInSideRight", target, chosen);
+    il.Append(left);
+    il.Append(il.Create(OpCodes.Ldfld, FindCutInSideField(client, "m_NKCSkillCutInSideLeft")));
+    il.Append(il.Create(OpCodes.Stloc, target));
+
+    il.Append(chosen);
+    il.Append(il.Create(OpCodes.Brfalse, notQueued));
+    il.Append(il.Create(OpCodes.Ldloc, target));
+    il.Append(il.Create(OpCodes.Call, isBusy));
+    il.Append(il.Create(OpCodes.Brtrue, park));
+    // Free slot: the stock body plays it immediately, so anything still parked
+    // for this side is stale and goes now rather than surfacing behind it.
+    il.Append(il.Create(OpCodes.Ldloc, target));
+    il.Append(il.Create(OpCodes.Call, clearPending));
+    il.Append(notQueued);
+    il.Append(il.Create(OpCodes.Ret));
+
+    il.Append(park);
+    il.Append(il.Create(OpCodes.Ldarg_3));
+    il.Append(il.Create(OpCodes.Ldarg, method.Parameters[3]));
+    il.Append(il.Create(OpCodes.Ldarg, method.Parameters[4]));
+    il.Append(il.Create(OpCodes.Ldc_R4, DeployCutInQueueSeconds()));
+    il.Append(il.Create(OpCodes.Call, queuePending));
+    il.Append(il.Create(OpCodes.Ldc_I4_1));
+    il.Append(il.Create(OpCodes.Ret));
+    return method;
+}
+
+static void AppendLoadCutInSide(ILProcessor il, TypeDefinition client, string fieldName, VariableDefinition target, Instruction chosen)
+{
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Ldfld, FindCutInSideField(client, fieldName)));
+    il.Append(il.Create(OpCodes.Stloc, target));
+    il.Append(il.Create(OpCodes.Br, chosen));
+}
+
+static FieldDefinition FindCutInSideField(TypeDefinition client, string fieldName)
+{
+    return client.Fields.FirstOrDefault(field => field.Name == fieldName)
+        ?? throw new InvalidOperationException($"NKCGameClient.{fieldName} was not found.");
+}
+
+// void RevivalSideFlushSkillCutIns(float deltaTime) - drains all four slots, each
+// paired with the variant PlaySkillCutIn would have stopped for it.
+static MethodDefinition BuildClientFlushSkillCutIns(
+    ModuleDefinition module,
+    TypeDefinition client,
+    TypeDefinition side,
+    MethodDefinition stop,
+    TypeReference effectManagerType)
+{
+    var flushPending = side.Methods.First(item => item.Name == "RevivalSideFlushPending");
+    var getEffectManager = client.Methods.First(item => item.Name == "GetNKCEffectManager" && item.Parameters.Count == 0);
+
+    var one = new MethodDefinition(
+        "RevivalSideFlushSkillCutInSide",
+        MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig,
+        module.TypeSystem.Void);
+    one.Parameters.Add(new ParameterDefinition("target", ParameterAttributes.None, side));
+    one.Parameters.Add(new ParameterDefinition("other", ParameterAttributes.None, side));
+    one.Parameters.Add(new ParameterDefinition("effectManager", ParameterAttributes.None, effectManagerType));
+    one.Parameters.Add(new ParameterDefinition("deltaTime", ParameterAttributes.None, module.TypeSystem.Single));
+    client.Methods.Add(one);
+    var oneIl = one.Body.GetILProcessor();
+    var oneDone = oneIl.Create(OpCodes.Ret);
+    oneIl.Append(oneIl.Create(OpCodes.Ldarg_0));
+    oneIl.Append(oneIl.Create(OpCodes.Brfalse, oneDone));
+    oneIl.Append(oneIl.Create(OpCodes.Ldarg_0));
+    oneIl.Append(oneIl.Create(OpCodes.Ldarg_2));
+    oneIl.Append(oneIl.Create(OpCodes.Ldarg_1));
+    oneIl.Append(oneIl.Create(OpCodes.Ldarg_3));
+    oneIl.Append(oneIl.Create(OpCodes.Call, flushPending));
+    oneIl.Append(oneDone);
+
+    var all = new MethodDefinition("RevivalSideFlushSkillCutIns", MethodAttributes.Public | MethodAttributes.HideBySig, module.TypeSystem.Void);
+    all.Parameters.Add(new ParameterDefinition("deltaTime", ParameterAttributes.None, module.TypeSystem.Single));
+    client.Methods.Add(all);
+    var effectManager = new VariableDefinition(effectManagerType);
+    all.Body.Variables.Add(effectManager);
+    all.Body.InitLocals = true;
+    var allIl = all.Body.GetILProcessor();
+    allIl.Append(allIl.Create(OpCodes.Ldarg_0));
+    allIl.Append(allIl.Create(OpCodes.Call, getEffectManager));
+    allIl.Append(allIl.Create(OpCodes.Stloc, effectManager));
+    foreach (var pair in new[]
+    {
+        ("m_NKCSkillCutInSideRight", "m_NKCSkillCutInSideRedRight"),
+        ("m_NKCSkillCutInSideLeft", "m_NKCSkillCutInSideRedLeft"),
+        ("m_NKCSkillCutInSideRedRight", "m_NKCSkillCutInSideRight"),
+        ("m_NKCSkillCutInSideRedLeft", "m_NKCSkillCutInSideLeft"),
+    })
+    {
+        allIl.Append(allIl.Create(OpCodes.Ldarg_0));
+        allIl.Append(allIl.Create(OpCodes.Ldfld, FindCutInSideField(client, pair.Item1)));
+        allIl.Append(allIl.Create(OpCodes.Ldarg_0));
+        allIl.Append(allIl.Create(OpCodes.Ldfld, FindCutInSideField(client, pair.Item2)));
+        allIl.Append(allIl.Create(OpCodes.Ldloc, effectManager));
+        allIl.Append(allIl.Create(OpCodes.Ldarg_1));
+        allIl.Append(allIl.Create(OpCodes.Call, one));
+    }
+    allIl.Append(allIl.Create(OpCodes.Ret));
+    return all;
+}
+
+static bool HasDeployCutInQueuePatch(ModuleDefinition module)
+{
+    var side = FindTypeDefinition(module, "NKC.NKCSkillCutInSide");
+    var client = FindTypeDefinition(module, "NKC.NKCGameClient");
+    if (side == null || client == null) return false;
+    if (!side.Fields.Any(field => field.Name == "m_RevivalSidePendingWait")) return false;
+    var playSkillCutIn = FindPlaySkillCutInMethod(client);
+    if (playSkillCutIn == null || !StartsWithDeployCutInPrologue(playSkillCutIn)) return false;
+    return client.Methods.Any(method =>
+        method.Name == "UpdateInner"
+        && method.HasBody
+        && method.Body.Instructions.Any(instruction =>
+            instruction.Operand is MethodReference called && called.Name == "RevivalSideFlushSkillCutIns"));
+}
+
+static bool StartsWithDeployCutInPrologue(MethodDefinition method)
+{
+    var instructions = method.Body.Instructions;
+    return instructions.Count >= 9
+        && instructions[0].OpCode.Code == Code.Ldarg_0
+        && instructions[6].Operand is MethodReference called
+        && called.Name == "RevivalSideQueueSkillCutIn"
+        && (instructions[7].OpCode.Code == Code.Brfalse || instructions[7].OpCode.Code == Code.Brfalse_S)
+        && instructions[8].OpCode.Code == Code.Ret;
+}
+
+// Same reasoning as the world-stop guard's removal: the launcher patches in
+// place, so turning the knob off has to undo the change rather than wait for a
+// backup restore. The stock bodies were never rewritten, so this is the
+// prologue, the update hook, and the injected members.
+static bool RemoveDeployCutInQueue(ModuleDefinition module)
+{
+    var side = FindTypeDefinition(module, "NKC.NKCSkillCutInSide");
+    var client = FindTypeDefinition(module, "NKC.NKCGameClient");
+    if (side == null || client == null) return false;
+
+    var changed = false;
+    var playSkillCutIn = FindPlaySkillCutInMethod(client);
+    if (playSkillCutIn != null && StartsWithDeployCutInPrologue(playSkillCutIn))
+    {
+        var il = playSkillCutIn.Body.GetILProcessor();
+        foreach (var instruction in playSkillCutIn.Body.Instructions.Take(9).ToArray()) il.Remove(instruction);
+        changed = true;
+    }
+
+    var updateInner = client.Methods.FirstOrDefault(method => method.Name == "UpdateInner" && method.HasBody);
+    if (updateInner != null)
+    {
+        var il = updateInner.Body.GetILProcessor();
+        foreach (var instruction in updateInner.Body.Instructions.ToArray())
+        {
+            if (instruction.Operand is not MethodReference called || called.Name != "RevivalSideFlushSkillCutIns") continue;
+            var loadDelta = instruction.Previous;
+            var loadThis = loadDelta?.Previous;
+            il.Remove(instruction);
+            if (loadDelta != null) il.Remove(loadDelta);
+            if (loadThis != null) il.Remove(loadThis);
+            changed = true;
+        }
+    }
+
+    foreach (var name in DeployCutInInjectedMethodNames())
+    {
+        foreach (var type in new[] { side, client })
+        {
+            foreach (var method in type.Methods.Where(item => item.Name == name).ToArray())
+            {
+                type.Methods.Remove(method);
+                changed = true;
+            }
+        }
+    }
+    foreach (var name in DeployCutInSideFieldNames())
+    {
+        foreach (var field in side.Fields.Where(item => item.Name == name).ToArray())
+        {
+            side.Fields.Remove(field);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// DEAD END, kept off by default and left here so it is not tried a third time.
+// A six-battle dive with this on broke 1, 2, 4 and 6 - no better than the three
+// unpatched runs recorded in HANDOFF-dive-cutin-stall.md. The reason is now
+// settled from IL rather than inferred: the deployment cut-in never touches this
+// world stop at all. NKCUnitClient.StateStart calls NKCGameClient.PlaySkillCutIn
+// directly, and NKMEventSkillCutIn.HostType is Client, so the whole cut-in path
+// is client-side presentation. The host's m_fWorldStopTime that this guard reads
+// stays 0 - exactly what commit 980d4049's instrumentation measured over 18
+// battles - so the guard never fires.
+//
+// The theory it was built on: deployment cut-ins stop the world, and
+// NKMGame.ProcessStopTime drains m_qEventTimeStop one stop per window - it
+// returns early while m_fWorldStopTime > 0 - so two stops that queue together
+// run back to back and their durations add.
+//
+// NKMGameServerHost.ProcecssRespawnCost calls ProcessAutoRespawn and
+// ProcessAutoRespawnAssist once per team per frame, and neither looks at the
+// world stop: whichever unit is next in the auto-respawn rotation enters play
+// even if a cut-in is still running. Guarding both on m_fWorldStopTime holds the
+// next unit back until the current stop has finished, which is exactly the
+// stagger the queue assumes.
+//
+// Update's ordering makes the read the right one: it decrements
+// m_fWorldStopTime, then calls ProcessStopTime (which may start the next stop),
+// and only then ProcecssRespawnCost. So the guard sees this frame's value.
+//
+// Deferral, not cancellation. GetNextAutoRespawnIndex only advances on the path
+// past the guard, so the rotation keeps its place and the held unit is the one
+// that respawns on the first frame after the stop clears. Respawn cost is
+// charged inside RespawnUnit, which the guard never reaches.
+//
+// Inert whenever no stop is in flight, so content that never stops the world -
+// including every dungeon whose NKMDungeonTemplet sets m_bNoTimeStop - is
+// untouched by construction.
+static string[] AutoRespawnGuardMethodNames() => new[] { "ProcessAutoRespawn", "ProcessAutoRespawnAssist" };
+
+static bool PatchAutoRespawnWorldStopGuard(ModuleDefinition module)
+{
+    var type = FindTypeDefinition(module, "NKM.NKMGameServerHost")
+        ?? throw new InvalidOperationException("NKM.NKMGameServerHost was not found.");
+    if (HasAutoRespawnWorldStopGuardPatch(module)) return false;
+
+    var worldStopTime = FindInheritedFieldReference(module, type, "m_fWorldStopTime");
+    var changed = false;
+    foreach (var name in AutoRespawnGuardMethodNames())
+    {
+        var method = FindAutoRespawnGuardMethod(type, name)
+            ?? throw new InvalidOperationException($"NKMGameServerHost.{name}(NKMGameTeamData, NKMGameRuntimeTeamData) was not found.");
+        if (StartsWithWorldStopGuard(method)) continue;
+
+        // Both bodies are a straight run of early-return checks with no
+        // exception handlers, so the guard goes in front of the first
+        // instruction and every existing branch target survives untouched.
+        var il = method.Body.GetILProcessor();
+        var resume = method.Body.Instructions[0];
+        // ble.un rather than ble, matching ProcessStopTime's own test: a NaN
+        // stop time falls through to the stock behaviour instead of wedging the
+        // rotation shut.
+        il.InsertBefore(resume, il.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(resume, il.Create(OpCodes.Ldfld, worldStopTime));
+        il.InsertBefore(resume, il.Create(OpCodes.Ldc_R4, 0f));
+        il.InsertBefore(resume, il.Create(OpCodes.Ble_Un, resume));
+        il.InsertBefore(resume, il.Create(OpCodes.Ret));
+        // The guard adds 17 bytes ahead of every original branch, so a short
+        // branch that already reached far could now overflow its sbyte offset.
+        // Same hazard, same remedy as PatchOperationSkipMaxCount.
+        ExpandShortBranches(method.Body);
+        changed = true;
+    }
+    return changed;
+}
+
+// Applied once already, so turning the knob back off has to take it out again -
+// the launcher patches the DLL in place and never restores the backup on its own.
+static bool RemoveAutoRespawnWorldStopGuard(ModuleDefinition module)
+{
+    var type = FindTypeDefinition(module, "NKM.NKMGameServerHost");
+    if (type == null) return false;
+
+    var changed = false;
+    foreach (var name in AutoRespawnGuardMethodNames())
+    {
+        var method = FindAutoRespawnGuardMethod(type, name);
+        if (method == null || !StartsWithWorldStopGuard(method)) continue;
+
+        // The guard sits ahead of the whole stock body and nothing branches into
+        // it, so dropping its five instructions leaves every other target intact.
+        // Branches this patch widened stay widened - valid IL, and the body only
+        // shrinks from here.
+        var il = method.Body.GetILProcessor();
+        foreach (var instruction in method.Body.Instructions.Take(5).ToArray()) il.Remove(instruction);
+        changed = true;
+    }
+    return changed;
+}
+
+static bool HasAutoRespawnWorldStopGuardPatch(ModuleDefinition module)
+{
+    var type = FindTypeDefinition(module, "NKM.NKMGameServerHost");
+    if (type == null) return false;
+    return AutoRespawnGuardMethodNames().All(name =>
+    {
+        var method = FindAutoRespawnGuardMethod(type, name);
+        return method != null && StartsWithWorldStopGuard(method);
+    });
+}
+
+static MethodDefinition? FindAutoRespawnGuardMethod(TypeDefinition type, string name)
+{
+    return type.Methods.FirstOrDefault(method =>
+        method.Name == name
+        && method.HasBody
+        && method.Parameters.Count == 2
+        && method.Parameters[0].ParameterType.FullName == "NKM.NKMGameTeamData"
+        && method.Parameters[1].ParameterType.FullName == "NKM.NKMGameRuntimeTeamData");
+}
+
+// The stock bodies both open with ldarg.0 / callvirt IsThreadSafe, so a leading
+// read of m_fWorldStopTime can only be this patch's own guard.
+static bool StartsWithWorldStopGuard(MethodDefinition method)
+{
+    var instructions = method.Body.Instructions;
+    return instructions.Count >= 5
+        && instructions[0].OpCode.Code == Code.Ldarg_0
+        && instructions[1].OpCode.Code == Code.Ldfld
+        && instructions[1].Operand is FieldReference field
+        && field.Name == "m_fWorldStopTime"
+        && instructions[2].OpCode.Code == Code.Ldc_R4
+        && (instructions[3].OpCode.Code == Code.Ble_Un || instructions[3].OpCode.Code == Code.Ble_Un_S)
+        && instructions[4].OpCode.Code == Code.Ret;
 }
 
 // The client's frame ceiling is a two-value enum -
@@ -4199,6 +4855,8 @@ sealed record PatchOptions(
     bool ApplyEpisodeProgressDifficultyFix,
     bool ApplyOperatorContractCategoryFix,
     bool ApplyFriendlyPvpUiFix,
+    bool ApplyDeployCutInQueue,
+    bool ApplyAutoRespawnWorldStopGuard,
     int OperationSkipMaxCount,
     int GameFrameLimitMax,
     bool ApplySteamLocalLogin,
@@ -4213,6 +4871,12 @@ sealed record PatchOptions(
         var envPatchEnabled = ReadEnvFlag("CS_PATCH_COUNTER_PASS_CLIENT", "CS_COUNTER_PASS_CLIENT_PATCH");
         var envSteamLocalLoginEnabled = ReadEnvFlag("CS_PATCH_STEAM_LOCAL_LOGIN", "CS_STEAM_LOCAL_LOGIN_PATCH");
         var envFrozenOfficialUpdateBypassEnabled = ReadEnvFlag("CS_PATCH_FROZEN_OFFICIAL_UPDATE_BYPASS", "CS_FROZEN_OFFICIAL_UPDATE_BYPASS_PATCH");
+        // Off unless the knob asks for it: a dive run showed the queue does not
+        // fix the overlap, so it stays available to test and nothing more.
+        var envDeployCutInQueueEnabled = ReadEnvFlag("CS_PATCH_DEPLOY_CUTIN_QUEUE", "CS_DEPLOY_CUTIN_QUEUE");
+        // Off unless the knob asks for it: a real dive run showed the guard does
+        // not fire, so it earns nothing and is still a combat-behaviour patch.
+        var envAutoRespawnWorldStopGuardEnabled = ReadEnvFlag("CS_PATCH_AUTO_RESPAWN_WORLD_STOP_GUARD", "CS_AUTO_RESPAWN_WORLD_STOP_GUARD");
         var legacyAll = HasArg(args, "--legacy-all") || HasArg(args, "--all");
         var disabledByEnv = !restore && !status && envSwitch && envPatchEnabled != true;
         var envDrivenCounterPassPatch = envSwitch && envPatchEnabled == true;
@@ -4245,6 +4909,12 @@ sealed record PatchOptions(
             ApplyEpisodeProgressDifficultyFix: !HasArg(args, "--no-episode-progress-difficulty-fix"),
             ApplyOperatorContractCategoryFix: !HasArg(args, "--no-operator-contract-category-fix"),
             ApplyFriendlyPvpUiFix: !HasArg(args, "--no-friendly-pvp-ui-fix"),
+            ApplyDeployCutInQueue: (envDeployCutInQueueEnabled == true
+                || HasArg(args, "--include-deploy-cutin-queue"))
+                && !HasArg(args, "--no-deploy-cutin-queue"),
+            ApplyAutoRespawnWorldStopGuard: (envAutoRespawnWorldStopGuardEnabled == true
+                || HasArg(args, "--include-auto-respawn-world-stop-guard"))
+                && !HasArg(args, "--no-auto-respawn-world-stop-guard"),
             OperationSkipMaxCount: ParseOperationSkipMaxCount(
                 ReadArgValue(args, "--operation-skip-max-count")
                 ?? Environment.GetEnvironmentVariable("CS_OPERATION_SKIP_MAX_COUNT")),
